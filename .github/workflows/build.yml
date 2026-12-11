@@ -1,0 +1,95 @@
+name: Build Web PWA & Android APK
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Web Bundle & Capacitor Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Set up Java 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install project dependencies
+        run: npm install
+
+      - name: Build production web bundle (dist/)
+        run: npm run build
+
+      - name: Install Capacitor & sync Android project
+        run: |
+          npm install --no-save @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
+          if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
+            npx cap init "Auto-Lister Pro AI" "com.autolister.pro.ai" --web-dir dist
+          fi
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+          npx cap sync android
+
+      - name: Build Android APK (assembleDebug)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Prepare release APK copy
+        run: |
+          mkdir -p release-assets
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-assets/app-debug.apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release-assets/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk"
+
+      - name: Upload Web Bundle Artifact (dist/)
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist-bundle-build-${{ github.run_number }}
+          path: dist/
+          retention-days: 30
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk-build-${{ github.run_number }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v4.6.${{ github.run_number }}
+          name: Auto-Lister Pro AI v4.6 (Build #${{ github.run_number }})
+          body: |
+            Automated CI/CD build for **Auto-Lister Pro AI Studio** (`com.autolister.pro.ai`).
+
+            - **Android APK**: Download `app-debug.apk` or `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
+            - **Live Web / PWA**: Automatically deployed via Railway Nixpacks with in-app Zero-Reinstall OTA update detection.
+            - **Commit**: `${{ github.sha }}`
+          files: |
+            release-assets/app-debug.apk
+            release-assets/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk
+          draft: false
+          prerelease: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

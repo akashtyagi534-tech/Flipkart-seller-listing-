@@ -1,0 +1,8 @@
+{
+  "appId": "com.autolister.pro.ai",
+  "appName": "Auto-Lister Pro AI",
+  "webDir": "dist",
+  "android": {
+    "allowMixedContent": true
+  }
+}
