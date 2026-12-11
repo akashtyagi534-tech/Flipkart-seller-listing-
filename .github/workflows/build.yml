@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Capacitor & sync Android project
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6 @capacitor/browser@^6
+          npm install --no-save --legacy-peer-deps @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6 @capacitor/app@^6
           if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
             npx cap init "Auto-Lister Pro AI" "com.autolister.pro.ai" --web-dir dist
           fi
@@ -56,7 +56,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Configure clean AndroidManifest & persistent WebView CookieJar
+      - name: Install Native Embedded WebView Plugin, 64-Bit ABI & Clean AndroidManifest
         run: |
           MANIFEST="android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ]; then
@@ -64,11 +64,25 @@ jobs:
             if ! grep -q "android.permission.ACCESS_NETWORK_STATE" "$MANIFEST"; then
               sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />|' "$MANIFEST"
             fi
+            # Ensure smooth OTP/Password keyboard resize without overlapping inputs
+            if ! grep -q "windowSoftInputMode" "$MANIFEST"; then
+              sed -i 's|android:name=".MainActivity"|android:name=".MainActivity"\n            android:windowSoftInputMode="adjustResize"|' "$MANIFEST"
+            fi
           fi
 
-          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
-          if [ -n "$MAIN_ACT" ]; then
-            cat << 'EOF' > "$MAIN_ACT"
+          # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
+          APP_GRADLE="android/app/build.gradle"
+          if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
+            sed -i 's|versionName "1.0"|versionName "5.2"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+          fi
+
+          # Copy native FlipkartPortalPlugin (Embedded Modal WebView + CookieManager + CSRF + 4-Image DataTransfer Auto-Injector)
+          PKG_DIR="android/app/src/main/java/com/autolister/pro/ai"
+          mkdir -p "$PKG_DIR"
+          cp android-native/FlipkartPortalPlugin.java "$PKG_DIR/FlipkartPortalPlugin.java"
+
+          MAIN_ACT="$PKG_DIR/MainActivity.java"
+          cat << 'EOF' > "$MAIN_ACT"
           package com.autolister.pro.ai;
 
           import android.os.Bundle;
@@ -79,6 +93,7 @@ jobs:
           public class MainActivity extends BridgeActivity {
               @Override
               public void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(FlipkartPortalPlugin.class);
                   super.onCreate(savedInstanceState);
                   CookieManager cookieManager = CookieManager.getInstance();
                   cookieManager.setAcceptCookie(true);
@@ -88,6 +103,11 @@ jobs:
                       settings.setDomStorageEnabled(true);
                       settings.setDatabaseEnabled(true);
                       settings.setJavaScriptEnabled(true);
+                      settings.setUseWideViewPort(true);
+                      settings.setLoadWithOverviewMode(true);
+                      settings.setSupportZoom(true);
+                      settings.setBuiltInZoomControls(true);
+                      settings.setDisplayZoomControls(false);
                   }
               }
 
@@ -98,8 +118,6 @@ jobs:
               }
           }
           EOF
-            sed -i 's/^          //' "$MAIN_ACT"
-          fi
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -193,16 +211,16 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.1.${{ github.run_number }}
-          name: Auto-Lister Pro Max v5.1 (Build #${{ github.run_number }})
+          tag_name: v5.2.${{ github.run_number }}
+          name: Auto-Lister Pro Max v5.2 (Build #${{ github.run_number }})
           body: |
-            Automated CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
+            Automated 64-bit CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
 
-            - **3 Practical Free AIs Vault**: Google Gemini (Primary Vision + 4-Angle + Copy), OpenRouter Free & Groq Free with 429 auto-rotation.
-            - **Single-Flow Smart Plan & Auto-Publish**: Smart Variation Brain (`Single Pack`, `Combo of 2`, `Family Pack of 3`, `Starter Kit`, `Travel Pack`), `<75%` Anti-Duplicate Guard & Direct MRP/Selling Price Only.
-            - **4-Angle Flipkart QC Studio**: Front (#FFFFFF), Back Spec Label, 45° Side Detail & Commercial Lifestyle with 1-tap Regenerate.
-            - **1-Tap Flipkart Seller Hub WebView Login**: Persistent CookieJar session & Direct Portal Auto-Upload (Zero CSV / Zero API Keys).
-            - **Android APK**: Download `app-debug.apk` or `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
+            - **Embedded In-App WebView (Zero External Chrome / Zero Trap)**: Full-screen modal Flipkart Seller Hub WebView with sticky **← Back to App & Save Session** bar, Reload & Close controls, and Android hardware Back button intercept.
+            - **Auto-Login Detection & 1.5s Auto-Return**: Automatically captures persistent `CookieManager` cookies + CSRF token & returns directly to Listing Studio.
+            - **Direct 4-Image Portal Upload + Live WebView DataTransfer Auto-Injector**: Attempts session-authenticated portal upload and seamlessly falls back to live WebView field + 4-image `DataTransfer` injection with floating progress pill.
+            - **3 Practical Free AIs Vault**: Google Gemini, OpenRouter Free & Groq Free with 429 auto-rotation, Direct MRP/Selling Price only & Smart Variation Brain.
+            - **Android 64-Bit APK**: Download `app-debug.apk` or `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
             release-assets/app-debug.apk
