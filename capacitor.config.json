@@ -2,7 +2,30 @@
   "appId": "com.autolister.pro.ai",
   "appName": "Auto-Lister Pro AI",
   "webDir": "dist",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "seller.flipkart.com",
+      "*.flipkart.com",
+      "supplier.meesho.com",
+      "*.meesho.com",
+      "partners.myntrainfo.com",
+      "*.myntrainfo.com",
+      "admin.shopify.com",
+      "*.shopify.com"
+    ]
+  },
+  "plugins": {
+    "CapacitorCookies": {
+      "enabled": true
+    },
+    "CapacitorHttp": {
+      "enabled": true
+    }
+  },
   "android": {
-    "allowMixedContent": true
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
   }
 }

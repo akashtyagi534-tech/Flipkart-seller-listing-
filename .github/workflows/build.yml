@@ -47,7 +47,7 @@ jobs:
 
       - name: Install Capacitor & sync Android project
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6
+          npm install --no-save --legacy-peer-deps @capacitor/core@^6 @capacitor/cli@^6 @capacitor/android@^6 @capacitor/browser@^6
           if [ ! -f capacitor.config.json ] && [ ! -f capacitor.config.ts ]; then
             npx cap init "Auto-Lister Pro AI" "com.autolister.pro.ai" --web-dir dist
           fi
@@ -55,6 +55,51 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+
+      - name: Configure clean AndroidManifest & persistent WebView CookieJar
+        run: |
+          MANIFEST="android/app/src/main/AndroidManifest.xml"
+          if [ -f "$MANIFEST" ]; then
+            # Ensure clean INTERNET & ACCESS_NETWORK_STATE only (no prohibited permissions)
+            if ! grep -q "android.permission.ACCESS_NETWORK_STATE" "$MANIFEST"; then
+              sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />|' "$MANIFEST"
+            fi
+          fi
+
+          MAIN_ACT=$(find android/app/src/main/java -name "MainActivity.java" | head -n 1)
+          if [ -n "$MAIN_ACT" ]; then
+            cat << 'EOF' > "$MAIN_ACT"
+          package com.autolister.pro.ai;
+
+          import android.os.Bundle;
+          import android.webkit.CookieManager;
+          import android.webkit.WebSettings;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  CookieManager cookieManager = CookieManager.getInstance();
+                  cookieManager.setAcceptCookie(true);
+                  if (getBridge() != null && getBridge().getWebView() != null) {
+                      cookieManager.setAcceptThirdPartyCookies(getBridge().getWebView(), true);
+                      WebSettings settings = getBridge().getWebView().getSettings();
+                      settings.setDomStorageEnabled(true);
+                      settings.setDatabaseEnabled(true);
+                      settings.setJavaScriptEnabled(true);
+                  }
+              }
+
+              @Override
+              public void onPause() {
+                  super.onPause();
+                  CookieManager.getInstance().flush();
+              }
+          }
+          EOF
+            sed -i 's/^          //' "$MAIN_ACT"
+          fi
 
       - name: Build Android APK (assembleDebug)
         working-directory: android
@@ -85,13 +130,16 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v4.6.${{ github.run_number }}
-          name: Auto-Lister Pro AI v4.6 (Build #${{ github.run_number }})
+          tag_name: v5.1.${{ github.run_number }}
+          name: Auto-Lister Pro Max v5.1 (Build #${{ github.run_number }})
           body: |
-            Automated CI/CD build for **Auto-Lister Pro AI Studio** (`com.autolister.pro.ai`).
+            Automated CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
 
+            - **3 Practical Free AIs Vault**: Google Gemini (Primary Vision + 4-Angle + Copy), OpenRouter Free & Groq Free with 429 auto-rotation.
+            - **Single-Flow Smart Plan & Auto-Publish**: Smart Variation Brain (`Single Pack`, `Combo of 2`, `Family Pack of 3`, `Starter Kit`, `Travel Pack`), `<75%` Anti-Duplicate Guard & Direct MRP/Selling Price Only.
+            - **4-Angle Flipkart QC Studio**: Front (#FFFFFF), Back Spec Label, 45° Side Detail & Commercial Lifestyle with 1-tap Regenerate.
+            - **1-Tap Flipkart Seller Hub WebView Login**: Persistent CookieJar session & Direct Portal Auto-Upload (Zero CSV / Zero API Keys).
             - **Android APK**: Download `app-debug.apk` or `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
-            - **Live Web / PWA**: Automatically deployed via Railway Nixpacks with in-app Zero-Reinstall OTA update detection.
             - **Commit**: `${{ github.sha }}`
           files: |
             release-assets/app-debug.apk
