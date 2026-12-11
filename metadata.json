@@ -1,0 +1,6 @@
+{
+  "name": "Auto-Lister Pro AI Studio",
+  "description": "Bulk e-commerce product listing generator with multi-angle studio image builder and CSV export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
