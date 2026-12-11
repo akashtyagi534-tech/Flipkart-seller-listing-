@@ -101,11 +101,74 @@ jobs:
             sed -i 's/^          //' "$MAIN_ACT"
           fi
 
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ runner.os }}-${{ hashFiles('package.json', 'capacitor.config.json') }}
+          restore-keys: |
+            gradle-android-${{ runner.os }}-
+
+      - name: Configure Google Maven Central mirror (bypass HTTP 429 rate limits)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def googleCentralMirror = "https://maven-central.storage-download.googleapis.com/maven2"
+
+          allprojects {
+              buildscript {
+                  repositories {
+                      all { ArtifactRepository repo ->
+                          if (repo instanceof MavenArtifactRepository && repo.name != "MavenCentralFallback") {
+                              def u = repo.url.toString()
+                              if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                                  repo.url = uri(googleCentralMirror)
+                              }
+                          }
+                      }
+                      maven {
+                          name = "MavenCentralFallback"
+                          url = uri("https://repo1.maven.org/maven2")
+                      }
+                  }
+              }
+              repositories {
+                  all { ArtifactRepository repo ->
+                      if (repo instanceof MavenArtifactRepository && repo.name != "MavenCentralFallback") {
+                          def u = repo.url.toString()
+                          if (u.startsWith("https://repo.maven.apache.org/maven2") || u.startsWith("https://repo1.maven.org/maven2")) {
+                              repo.url = uri(googleCentralMirror)
+                          }
+                      }
+                  }
+                  maven {
+                      name = "MavenCentralFallback"
+                      url = uri("https://repo1.maven.org/maven2")
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' >> ~/.gradle/gradle.properties
+          org.gradle.internal.http.connectionTimeout=60000
+          org.gradle.internal.http.socketTimeout=60000
+          EOF
+
       - name: Build Android APK (assembleDebug)
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          for attempt in 1 2 3; do
+            echo "Gradle assembleDebug attempt $attempt/3..."
+            if ./gradlew assembleDebug --no-daemon --max-workers=2; then
+              exit 0
+            fi
+            echo "Attempt $attempt failed; waiting 15s before retry..."
+            sleep 15
+          done
+          exit 1
 
       - name: Prepare release APK copy
         run: |
