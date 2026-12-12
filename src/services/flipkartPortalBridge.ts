@@ -1,5 +1,7 @@
-// Unified Native Android Capacitor + Web Bridge for Embedded Flipkart Seller Hub WebView,
-// Session/Cookie/CSRF Capture, Hardware Back Button Intercept, and Direct Portal Upload + Auto-Injector
+// Unified Native Android Capacitor + Web Bridge for Embedded Flipkart Seller Hub Desktop WebView,
+// Session/Cookie/CSRF Capture, Hardware Back Button Intercept, Brand Scrubbing,
+// and the Real Flipkart 5-Tab Form Automation Engine (Label Addressing, Sequential 1-by-1 Uploads,
+// Tab-Switch Saves, Pill-Field Keywords, Grouped Numeric & Matrix Read-Back Repair, Auto-Send to QC)
 
 export interface PortalSessionCapture {
   connected: boolean;
@@ -20,16 +22,22 @@ export interface PortalAutoFillPayload {
   mrp: string;
   sellingPrice: string;
   stock: string;
+  procurementSla?: string;
   hsn: string;
   gst: string;
   weight: string;
   dimensions: string;
+  packageLength?: string;
+  packageBreadth?: string;
+  packageHeight?: string;
+  packageWeightKg?: string;
   origin: string;
   shelfLife: string;
   bulletPoints: string[];
   description: string;
   keywords: string;
-  images: string[]; // All 4 generated base64 studio images (Front, Back, Side, Lifestyle)
+  images: string[]; // All 4 1200x1200 AI studio images (Front Hero, 45° Editorial, Infographic, Lifestyle)
+  autoSendToQc?: boolean; // true = 1-click Send to QC, false = stop on validated all-green draft
 }
 
 export interface DirectPortalUploadResult {
@@ -49,15 +57,97 @@ export interface VerifySessionResult {
   reason?: string;
 }
 
+const MARKETPLACE_NAMES_REGEX =
+  /\b(flipkart|amazon|meesho|myntra|snapdeal|ajio|nykaa|jiomart|shopify|tata\s*cliq|ebay|walmart)\b/gi;
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Flipkart QC Brand & Marketplace Scrubber:
+ * Strips the seller's brand name and marketplace names from Description and Search Keywords
+ * because Flipkart QC rejects brand/marketplace mentions inside description & keyword pills.
+ */
+export function scrubBrandAndMarketplaceText(
+  rawText: string,
+  brandName: string,
+  mode: 'description' | 'keywords' = 'description'
+): string {
+  if (!rawText) return '';
+  let out = rawText.replace(MARKETPLACE_NAMES_REGEX, ' ');
+
+  const cleanBrand = (brandName || '').trim();
+  if (cleanBrand.length >= 2 && cleanBrand.toLowerCase() !== 'generic' && cleanBrand.toLowerCase() !== 'standard') {
+    // Strip exact full brand phrase first
+    out = out.replace(new RegExp(`\\b${escapeRegexLiteral(cleanBrand)}\\b`, 'gi'), ' ');
+    // Strip distinct brand words (length >= 3, excluding common generic nouns)
+    const genericWords = new Set(['pure', 'natural', 'herbal', 'care', 'plus', 'pro', 'india', 'home', 'oil', 'pack', 'studio']);
+    cleanBrand
+      .split(/\s+/)
+      .map((w) => w.trim())
+      .filter((w) => w.length >= 3 && !genericWords.has(w.toLowerCase()))
+      .forEach((word) => {
+        out = out.replace(new RegExp(`\\b${escapeRegexLiteral(word)}\\b`, 'gi'), ' ');
+      });
+  }
+
+  if (mode === 'keywords') {
+    const tokens = out
+      .split(/[,;\n|]+/)
+      .map((t) => t.replace(/\s+/g, ' ').replace(/^[-–•:.\s]+|[-–•:.\s]+$/g, '').trim())
+      .filter((t) => t.length >= 3);
+    return Array.from(new Set(tokens.map((t) => t.toLowerCase()))).join(', ');
+  }
+
+  return out
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/\s+([,.;:!?])/g, '$1')
+    .replace(/\(\s*\)/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Parses a dimension string like "12x8x6 cm" or "15 x 10 x 5" into crisp numeric L/B/H strings.
+ */
+export function parsePackageDimensionsNumeric(
+  dimStr: string
+): { length: string; breadth: string; height: string } {
+  const nums = (dimStr || '').match(/\d+(?:\.\d+)?/g) || [];
+  return {
+    length: nums[0] || '12',
+    breadth: nums[1] || '8',
+    height: nums[2] || '6',
+  };
+}
+
+/**
+ * Normalizes a weight string like "250 gm" / "0.25 kg" to kg string expected by Flipkart's Package Weight field.
+ */
+export function parsePackageWeightKg(weightStr: string): string {
+  const raw = (weightStr || '').trim().toLowerCase();
+  const numMatch = raw.match(/\d+(?:\.\d+)?/);
+  const val = numMatch ? parseFloat(numMatch[0]) : 0.25;
+  if (!Number.isFinite(val) || val <= 0) return '0.25';
+  if (raw.includes('kg')) return String(Number(val.toFixed(3)));
+  if (raw.includes('g') || raw.includes('ml') || val > 20) {
+    return String(Number(Math.max(0.05, val / 1000).toFixed(3)));
+  }
+  return String(Number(val.toFixed(3)));
+}
+
 interface NativeFlipkartPortalPlugin {
   openPortalWebView: (opts: {
     url: string;
     mode: 'login' | 'autofill';
     autoFillPayloadJson?: string;
+    autoFillScript?: string;
     listingIndex?: number;
     totalListings?: number;
     storeHint?: string;
     desktopMode?: boolean;
+    autoSendToQc?: boolean;
   }) => Promise<{ opened: boolean; mode: string; desktopMode?: boolean }>;
   getCapturedSession: () => Promise<PortalSessionCapture>;
   verifySession: () => Promise<VerifySessionResult>;
@@ -67,7 +157,7 @@ interface NativeFlipkartPortalPlugin {
   }) => Promise<DirectPortalUploadResult>;
   clearSession: () => Promise<{ cleared: boolean }>;
   addListener?: (
-    eventName: 'sessionCaptured' | 'autoFillProgress',
+    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep',
     listenerFunc: (data: Record<string, unknown>) => void
   ) => Promise<{ remove: () => void }> | { remove: () => void };
 }
@@ -116,18 +206,24 @@ export async function openNativeEmbeddedPortalWebView(opts: {
   totalListings?: number;
   storeHint?: string;
   desktopMode?: boolean;
+  autoSendToQc?: boolean;
 }): Promise<boolean> {
   try {
     const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
     if (!plugin?.openPortalWebView) return false;
+    const autoFillScript = opts.autoFillPayload
+      ? buildFullDataTransferAutoInjectorScript(opts.autoFillPayload)
+      : '';
     await plugin.openPortalWebView({
       url: opts.url,
       mode: opts.mode,
       autoFillPayloadJson: opts.autoFillPayload ? JSON.stringify(opts.autoFillPayload) : '',
+      autoFillScript,
       listingIndex: opts.listingIndex ?? 1,
       totalListings: opts.totalListings ?? 1,
       storeHint: opts.storeHint ?? '',
       desktopMode: opts.desktopMode !== false,
+      autoSendToQc: opts.autoSendToQc !== false,
     });
     return true;
   } catch {
@@ -184,7 +280,15 @@ export async function clearNativePortalSession(): Promise<void> {
 
 export function subscribeNativePortalEvents(handlers: {
   onSessionCaptured?: (data: PortalSessionCapture) => void;
-  onAutoFillProgress?: (data: { filledFields: number; attachedImages: number; sku: string }) => void;
+  onAutoFillProgress?: (data: {
+    filledFields: number;
+    attachedImages: number;
+    sku: string;
+    tabSummary?: string;
+    repairedCells?: number;
+    sentToQc?: boolean;
+  }) => void;
+  onAutoFillStep?: (data: { stepText: string }) => void;
 }): () => void {
   const cleanups: Array<() => void> = [];
   try {
@@ -199,8 +303,21 @@ export function subscribeNativePortalEvents(handlers: {
       if (handlers.onAutoFillProgress) {
         const res = plugin.addListener('autoFillProgress', (d) =>
           handlers.onAutoFillProgress?.(
-            d as unknown as { filledFields: number; attachedImages: number; sku: string }
+            d as unknown as {
+              filledFields: number;
+              attachedImages: number;
+              sku: string;
+              tabSummary?: string;
+              repairedCells?: number;
+              sentToQc?: boolean;
+            }
           )
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onAutoFillStep) {
+        const res = plugin.addListener('autoFillStep', (d) =>
+          handlers.onAutoFillStep?.(d as unknown as { stepText: string })
         );
         Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
       }
@@ -253,81 +370,469 @@ export function subscribeAndroidHardwareBackButton(onBack: () => void): () => vo
 }
 
 /**
- * Generates the MutationObserver-backed Flipkart Desktop Seller Hub Live Auto-Injector JS snippet
- * that waits until the desktop Add New Listing form inputs mount, then populates all catalog fields
- * AND attaches all 4 generated AI image blobs via DataTransfer.
+ * REAL FLIPKART 5-TAB FORM AUTOMATION ENGINE:
+ * Encodes all real Flipkart Seller Hub desktop form behaviors:
+ *  1. MutationObserver wait until Add a Single Listing form mounts
+ *  2. Label-based field addressing (strips '*', stamps controls, React/Angular native setters)
+ *  3. Sequential 1-by-1 image upload into #upload-image via DataTransfer + File blobs (awaits each slot!)
+ *  4. Tab-Switch Save Model across Price, Stock & Shipping -> Product Description -> Additional Description -> Variant Matrix
+ *     with live tab bar (filled/total) status read-back
+ *  5. Pill-Field Keyword Writer (clicks pill container, enters each scrubbed keyword individually + dispatches real Enter)
+ *  6. Grouped Numeric (Length/Breadth/Height/Weight with settle delays) & Matrix Read-Back Auto-Repair
+ *  7. Safe Draft vs. Auto-Send to QC Switch with live floating top-bar step logging
  */
 export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillPayload): string {
+  const dims = parsePackageDimensionsNumeric(payload.dimensions);
+  const weightKg = payload.packageWeightKg || parsePackageWeightKg(payload.weight);
+  const scrubbedDescription = scrubBrandAndMarketplaceText(
+    payload.description,
+    payload.brand,
+    'description'
+  );
+  const scrubbedKeywordsStr = scrubBrandAndMarketplaceText(
+    payload.keywords,
+    payload.brand,
+    'keywords'
+  );
+  const keywordPills = scrubbedKeywordsStr
+    .split(',')
+    .map((k) => k.trim())
+    .filter((k) => k.length >= 3)
+    .slice(0, 10);
+
   const safePayload = {
-    ...payload,
-    images: payload.images.slice(0, 4),
+    sku: payload.sku,
+    title: payload.title,
+    brand: payload.brand,
+    category: payload.category,
+    mrp: payload.mrp,
+    sellingPrice: payload.sellingPrice,
+    stock: payload.stock || '50',
+    procurementSla: payload.procurementSla || '2',
+    hsn: payload.hsn || '33049990',
+    gst: payload.gst || '18',
+    packageLength: payload.packageLength || dims.length,
+    packageBreadth: payload.packageBreadth || dims.breadth,
+    packageHeight: payload.packageHeight || dims.height,
+    packageWeightKg: weightKg,
+    origin: payload.origin || 'India',
+    shelfLife: payload.shelfLife || '24 Months',
+    bulletPoints: (payload.bulletPoints || []).slice(0, 5),
+    description: scrubbedDescription,
+    keywordPills,
+    images: (payload.images || []).slice(0, 4),
+    autoSendToQc: payload.autoSendToQc !== false,
   };
-  return `(() => {
+
+  return `(function(){
+  if (window.__alFiveTabEngineRunning) return;
+  window.__alFiveTabEngineRunning = true;
+
   const d = ${JSON.stringify(safePayload)};
-  const fill = (selectors, val) => {
-    if (val === undefined || val === null || val === '') return false;
-    for (const s of selectors) {
-      const el = document.querySelector(s);
-      if (el && !el.disabled && el.offsetParent !== null) {
-        const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        setter ? setter.call(el, String(val)) : (el.value = String(val));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const logStep = (msg) => {
+    try {
+      console.log('[Auto-Lister 5-Tab Engine]', msg);
+      if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillStep) {
+        window.FlipkartPortalBridge.onAutoFillStep(String(msg));
+      }
+    } catch (_) {}
+  };
+
+  const norm = (s) => String(s || '')
+    .replace(/[*:\u00a0]/g, ' ')
+    .replace(/\\(required\\)|\\(optional\\)|\\(mandatory\\)/gi, ' ')
+    .replace(/\\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  const isVisible = (el) => {
+    if (!el || el.disabled) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+
+  const setNativeValue = (el, val, dispatchBlur = true) => {
+    if (!el || val === undefined || val === null || String(val).trim() === '') return false;
+    try {
+      const strVal = String(val).trim();
+      el.focus();
+      if (el.tagName === 'SELECT') {
+        const opts = Array.from(el.options || []);
+        const match = opts.find((o) => norm(o.textContent).includes(norm(strVal)) || norm(o.value) === norm(strVal));
+        const nextVal = match ? match.value : strVal;
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, 'value')?.set;
+        setter ? setter.call(el, nextVal) : (el.value = nextVal);
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
-        el.dispatchEvent(new Event('blur', { bubbles: true }));
+        if (dispatchBlur) el.dispatchEvent(new Event('blur', { bubbles: true }));
+        el.setAttribute('data-al-filled', '1');
         return true;
       }
-    }
-    return false;
-  };
-  const tryInject = () => {
-    let filled = 0;
-    if (fill(['input[name*="sku" i]', 'input[placeholder*="SKU" i]', 'input[id*="sku" i]'], d.sku)) filled++;
-    if (fill(['input[name*="title" i]', 'input[placeholder*="Title" i]', 'input[placeholder*="Product Name" i]'], d.title)) filled++;
-    if (fill(['input[name*="brand" i]', 'input[placeholder*="Brand" i]'], d.brand)) filled++;
-    if (fill(['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'], d.mrp)) filled++;
-    if (fill(['input[name*="selling" i]', 'input[name*="price" i]', 'input[placeholder*="Selling Price" i]'], d.sellingPrice)) filled++;
-    if (fill(['input[name*="stock" i]', 'input[name*="inventory" i]', 'input[placeholder*="Stock" i]'], d.stock)) filled++;
-    if (fill(['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'], d.hsn)) filled++;
-    if (fill(['input[name*="gst" i]', 'input[name*="tax" i]'], d.gst)) filled++;
-    if (fill(['input[name*="weight" i]'], d.weight)) filled++;
-    if (fill(['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'], d.description)) filled++;
-    if (fill(['input[name*="keyword" i]', 'textarea[name*="keyword" i]'], d.keywords)) filled++;
-
-    let attached = 0;
-    const fileInputs = document.querySelectorAll('input[type="file"]');
-    if (Array.isArray(d.images) && d.images.length > 0 && fileInputs.length > 0 && typeof DataTransfer !== 'undefined') {
-      const dt = new DataTransfer();
-      d.images.forEach((dataUrl, idx) => {
-        if (!dataUrl || !dataUrl.includes(',')) return;
-        const [meta, b64] = dataUrl.split(',');
-        const mime = (meta.match(/:(.*?);/) || [])[1] || 'image/jpeg';
-        const bin = atob(b64);
-        const bytes = new Uint8Array(bin.length);
-        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-        dt.items.add(new File([bytes], 'flipkart-studio-' + (idx + 1) + '.jpg', { type: mime }));
-        attached++;
-      });
-      fileInputs.forEach((input) => {
-        try {
-          input.files = dt.files;
-          input.dispatchEvent(new Event('change', { bubbles: true }));
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-        } catch {}
-      });
-    }
-    if (filled > 0 || attached > 0) {
-      console.log('Auto-Lister Pro Max: Injected ' + filled + ' desktop fields + ' + attached + ' AI images for', d.sku);
+      const proto = el.tagName === 'TEXTAREA'
+        ? window.HTMLTextAreaElement.prototype
+        : window.HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      setter ? setter.call(el, strVal) : (el.value = strVal);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      if (dispatchBlur) el.dispatchEvent(new Event('blur', { bubbles: true }));
+      el.setAttribute('data-al-filled', '1');
       return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // 1. LABEL-BASED FIELD ADDRESSING (Zero brittle positional indexes!)
+  const findControlByLabels = (labelCandidates, fallbackSelectors = []) => {
+    const targets = labelCandidates.map(norm);
+    const labelNodes = Array.from(
+      document.querySelectorAll('label, span, div, th, p, [class*="label" i], [class*="title" i]')
+    );
+
+    for (const target of targets) {
+      for (const node of labelNodes) {
+        if (node.children.length > 3) continue;
+        const txt = norm(node.textContent);
+        if (!txt || txt.length > 60) continue;
+        if (txt === target || txt.startsWith(target + ' ') || (target.length >= 6 && txt.includes(target))) {
+          // Case A: <label for="id">
+          if (node.tagName === 'LABEL' && node.getAttribute('for')) {
+            const byFor = document.getElementById(node.getAttribute('for'));
+            if (byFor && isVisible(byFor)) return byFor;
+          }
+          // Case B: Closest field wrapper / row / table cell
+          let parent = node.parentElement;
+          for (let depth = 0; depth < 4 && parent; depth++) {
+            const ctrl = parent.querySelector(
+              'input:not([type="hidden"]):not([type="file"]):not([type="checkbox"]):not([type="radio"]), textarea, select'
+            );
+            if (ctrl && isVisible(ctrl)) return ctrl;
+            parent = parent.parentElement;
+          }
+        }
+      }
+    }
+
+    // Attribute / aria-label / placeholder fallback
+    for (const sel of fallbackSelectors) {
+      const el = document.querySelector(sel);
+      if (el && isVisible(el)) return el;
+    }
+    return null;
+  };
+
+  const fillByLabels = (labelCandidates, val, fallbackSelectors = []) => {
+    const ctrl = findControlByLabels(labelCandidates, fallbackSelectors);
+    if (!ctrl) return false;
+    return setNativeValue(ctrl, val, true);
+  };
+
+  const readByLabels = (labelCandidates, fallbackSelectors = []) => {
+    const ctrl = findControlByLabels(labelCandidates, fallbackSelectors);
+    if (!ctrl) return null;
+    return String(ctrl.value || '').trim();
+  };
+
+  // 2. SEQUENTIAL 1-BY-1 IMAGE UPLOAD INTO #upload-image (Awaits each slot before triggering next!)
+  const dataUrlToFile = (dataUrl, fileName) => {
+    if (!dataUrl || dataUrl.indexOf(',') === -1) return null;
+    const parts = dataUrl.split(',');
+    const mimeMatch = parts[0].match(/:(.*?);/);
+    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
+    const bin = atob(parts[1]);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return new File([arr], fileName, { type: mime });
+  };
+
+  const countUploadedThumbnails = () => {
+    const imgs = Array.from(document.querySelectorAll('img[src*="rukminim"], img[src*="flipkart"], img[src^="blob:"], [class*="thumbnail" i] img, [class*="image-preview" i] img, [class*="uploaded" i] img'));
+    return imgs.filter((im) => im.offsetWidth >= 24 && im.offsetHeight >= 24).length;
+  };
+
+  const waitForSingleImageUpload = (prevCount, timeoutMs = 7500) => new Promise((resolve) => {
+    const start = Date.now();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { obs.disconnect(); } catch (_) {}
+      resolve(true);
+    };
+    const check = () => {
+      const hasSpinner = Boolean(document.querySelector('[class*="spinner" i], [class*="uploading" i], [role="progressbar"]'));
+      if (countUploadedThumbnails() > prevCount && !hasSpinner) {
+        finish();
+        return;
+      }
+      if (Date.now() - start >= timeoutMs) finish();
+    };
+    const obs = new MutationObserver(check);
+    if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true });
+    const interval = setInterval(() => {
+      if (done) { clearInterval(interval); return; }
+      check();
+    }, 320);
+    setTimeout(() => { clearInterval(interval); finish(); }, timeoutMs);
+  });
+
+  const uploadImagesSequentially = async (images) => {
+    if (!Array.isArray(images) || images.length === 0 || typeof DataTransfer === 'undefined') return 0;
+    const names = [
+      '01_front_studio_hero_1200.jpg',
+      '02_45deg_editorial_1200.jpg',
+      '03_benefits_infographic_1200.jpg',
+      '04_lifestyle_scene_1200.jpg',
+    ];
+    let uploaded = 0;
+    for (let idx = 0; idx < Math.min(4, images.length); idx++) {
+      const file = dataUrlToFile(images[idx], names[idx] || ('studio_' + (idx + 1) + '.jpg'));
+      if (!file) continue;
+
+      const fileInput =
+        document.querySelector('#upload-image') ||
+        document.querySelector('input#upload-image[type="file"]') ||
+        document.querySelector('input[type="file"][accept*="image" i]') ||
+        document.querySelector('input[type="file"]');
+
+      if (!fileInput) break;
+      logStep('Step 1/6: Uploading Image ' + (idx + 1) + '/4 (1200x1200 QC)...');
+      const beforeCount = countUploadedThumbnails();
+      try {
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+        fileInput.dispatchEvent(new Event('input', { bubbles: true }));
+        uploaded++;
+        await waitForSingleImageUpload(beforeCount, 7500);
+        await sleep(500);
+      } catch (_) {}
+    }
+    return uploaded;
+  };
+
+  // 3. TAB-SWITCH SAVE MODEL + (filled/total) TAB BAR STATUS READ-BACK
+  const findTabElement = (patterns) => {
+    const candidates = Array.from(
+      document.querySelectorAll('[role="tab"], button, a, li, [class*="tab" i], [class*="section-header" i]')
+    );
+    for (const pat of patterns) {
+      const target = norm(pat);
+      for (const el of candidates) {
+        if (!isVisible(el)) continue;
+        const txt = norm(el.textContent);
+        if (txt.length <= 65 && txt.includes(target)) return el;
+      }
+    }
+    return null;
+  };
+
+  const readTabBarSummary = () => {
+    const tabs = Array.from(document.querySelectorAll('[role="tab"], [class*="tab" i]'));
+    const stats = [];
+    for (const t of tabs) {
+      const raw = (t.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (/\\(\\d+\\s*\\/\\s*\\d+\\)/.test(raw) && raw.length <= 55) {
+        stats.push(raw);
+      }
+    }
+    return Array.from(new Set(stats)).slice(0, 5).join(' · ');
+  };
+
+  const switchTabAndConfirmSave = async (patterns, labelName) => {
+    const tabEl = findTabElement(patterns);
+    if (tabEl) {
+      try {
+        tabEl.scrollIntoView({ block: 'center', behavior: 'instant' });
+        tabEl.click();
+        await sleep(550);
+        const summary = readTabBarSummary();
+        if (summary) logStep('Saved Tab -> ' + labelName + ' | ' + summary);
+        return true;
+      } catch (_) {}
     }
     return false;
   };
 
-  if (tryInject()) return;
+  // 4. PILL-FIELD KEYWORD WRITER (Individual keywords + real Enter keypress, NEVER raw blur/change!)
+  const writeKeywordPills = async (pills) => {
+    if (!Array.isArray(pills) || pills.length === 0) return 0;
+    const ctrl = findControlByLabels(
+      ['Search Keywords', 'Keywords', 'Search Tags', 'Product Keywords'],
+      ['input[name*="keyword" i]', 'input[placeholder*="keyword" i]', '[class*="tag" i] input', '[class*="pill" i] input']
+    );
+    if (!ctrl) return 0;
+    const container = ctrl.closest('[class*="pill" i], [class*="chip" i], [class*="tag" i], [class*="multi" i]') || ctrl.parentElement;
+    let added = 0;
+    for (const kw of pills) {
+      const cleanKw = String(kw || '').trim();
+      if (!cleanKw) continue;
+      try {
+        if (container && container.click) container.click();
+        ctrl.focus();
+        const proto = ctrl.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+        setter ? setter.call(ctrl, cleanKw) : (ctrl.value = cleanKw);
+        ctrl.dispatchEvent(new Event('input', { bubbles: true }));
+        await sleep(90);
+        const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
+        ctrl.dispatchEvent(new KeyboardEvent('keydown', enterInit));
+        ctrl.dispatchEvent(new KeyboardEvent('keypress', enterInit));
+        ctrl.dispatchEvent(new KeyboardEvent('keyup', enterInit));
+        added++;
+        await sleep(180);
+      } catch (_) {}
+    }
+    return added;
+  };
+
+  // 5. GROUPED NUMERIC FILLER (Length, Breadth, Height, Weight one at a time with settle delay!)
+  const fillGroupedDimensionsSequentially = async () => {
+    let count = 0;
+    const dimQueue = [
+      { labels: ['Package Length', 'Length (cm)', 'Length'], sels: ['input[name*="length" i]'], val: d.packageLength },
+      { labels: ['Package Breadth', 'Breadth (cm)', 'Package Width', 'Breadth'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], val: d.packageBreadth },
+      { labels: ['Package Height', 'Height (cm)', 'Height'], sels: ['input[name*="height" i]'], val: d.packageHeight },
+      { labels: ['Package Weight', 'Weight (kg)', 'Shipping Weight', 'Weight'], sels: ['input[name*="weight" i]'], val: d.packageWeightKg },
+    ];
+    for (const field of dimQueue) {
+      if (fillByLabels(field.labels, field.val, field.sels)) {
+        count++;
+        await sleep(260); // Mandatory settle delay so grouped React state doesn't overwrite earlier values
+      }
+    }
+    return count;
+  };
+
+  const runFiveTabAutomation = async () => {
+    let filledFields = 0;
+
+    // STEP 1: Sequential 1-by-1 4-Image Upload
+    await switchTabAndConfirmSave(['Product Photos', 'Photos', 'Images'], 'Product Photos');
+    const attachedImages = await uploadImagesSequentially(d.images);
+
+    // STEP 2: Tab — Price, Stock & Shipping
+    logStep('Step 2/6: Filling Price, Stock, SLA, HSN & Dimensions...');
+    await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
+    if (fillByLabels(['Seller SKU ID', 'Seller SKU', 'SKU ID', 'SKU'], d.sku, ['input[name*="sku" i]', 'input[placeholder*="SKU" i]'])) filledFields++;
+    if (fillByLabels(['Listing Status'], 'Active', ['select[name*="status" i]'])) filledFields++;
+    if (fillByLabels(['MRP', 'Maximum Retail Price'], d.mrp, ['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'])) filledFields++;
+    if (fillByLabels(['Your Selling Price', 'Selling Price', 'Offer Price'], d.sellingPrice, ['input[name*="selling" i]', 'input[placeholder*="Selling Price" i]'])) filledFields++;
+    if (fillByLabels(['Stock', 'Inventory', 'Stock Count', 'Quantity'], d.stock, ['input[name*="stock" i]', 'input[name*="inventory" i]'])) filledFields++;
+    if (fillByLabels(['Procurement SLA', 'Dispatch SLA', 'SLA'], d.procurementSla, ['input[name*="sla" i]'])) filledFields++;
+    if (fillByLabels(['HSN', 'HSN Code'], d.hsn, ['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'])) filledFields++;
+    if (fillByLabels(['Tax Code', 'GST', 'GST %'], d.gst, ['input[name*="gst" i]', 'select[name*="tax" i]'])) filledFields++;
+    if (fillByLabels(['Country of Origin', 'Origin'], d.origin, ['input[name*="origin" i]', 'select[name*="origin" i]'])) filledFields++;
+    filledFields += await fillGroupedDimensionsSequentially();
+
+    // STEP 3: Switch to Product Description (Triggers Save of Tab 1!)
+    logStep('Step 3/6: Switching Tab to Save & Filling Product Description...');
+    await switchTabAndConfirmSave(['Product Description'], 'Product Description');
+    if (fillByLabels(['Brand', 'Brand Name'], d.brand, ['input[name*="brand" i]', 'input[placeholder*="Brand" i]'])) filledFields++;
+    if (fillByLabels(['Product Title', 'Title', 'Model Name', 'Product Name'], d.title, ['input[name*="title" i]', 'input[placeholder*="Title" i]'])) filledFields++;
+    if (fillByLabels(['Shelf Life', 'Maximum Shelf Life'], d.shelfLife, ['input[name*="shelf" i]'])) filledFields++;
+    if (fillByLabels(['Description', 'Product Description'], d.description, ['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'])) filledFields++;
+
+    // STEP 4: Switch to Additional Description (Triggers Save of Tab 2!) & Write Keyword Pills
+    logStep('Step 4/6: Filling Additional Description & Brand-Scrubbed Keyword Pills...');
+    await switchTabAndConfirmSave(['Additional Description'], 'Additional Description');
+    const bulletsText = Array.isArray(d.bulletPoints) ? d.bulletPoints.join('; ') : '';
+    if (bulletsText && fillByLabels(['Key Features', 'Highlights', 'Other Features'], bulletsText, ['textarea[name*="feature" i]', 'input[name*="feature" i]'])) filledFields++;
+    const pillsWritten = await writeKeywordPills(d.keywordPills);
+    if (pillsWritten > 0) filledFields++;
+
+    // STEP 5: Variant Matrix Tab-Switch Save & Read-Back Auto-Repair
+    logStep('Step 5/6: Variant Matrix Tab-Switch Save & Read-Back Repair...');
+    await switchTabAndConfirmSave(['Variant Matrix', 'Variant', 'Variants'], 'Variant Matrix');
+    await sleep(450);
+    // Bounce back to Price, Stock & Shipping to force save & audit dropped cells
+    await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
+    await sleep(450);
+
+    let repairedCells = 0;
+    const matrixAudit = [
+      { labels: ['Procurement SLA', 'Dispatch SLA', 'SLA'], sels: ['input[name*="sla" i]'], expected: d.procurementSla },
+      { labels: ['Stock', 'Inventory', 'Stock Count'], sels: ['input[name*="stock" i]', 'input[name*="inventory" i]'], expected: d.stock },
+      { labels: ['MRP', 'Maximum Retail Price'], sels: ['input[name*="mrp" i]'], expected: d.mrp },
+      { labels: ['Your Selling Price', 'Selling Price'], sels: ['input[name*="selling" i]'], expected: d.sellingPrice },
+      { labels: ['Package Length', 'Length'], sels: ['input[name*="length" i]'], expected: d.packageLength },
+      { labels: ['Package Breadth', 'Breadth', 'Package Width'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], expected: d.packageBreadth },
+      { labels: ['Package Height', 'Height'], sels: ['input[name*="height" i]'], expected: d.packageHeight },
+      { labels: ['Package Weight', 'Weight'], sels: ['input[name*="weight" i]'], expected: d.packageWeightKg },
+    ];
+
+    for (let pass = 1; pass <= 2; pass++) {
+      let droppedInPass = 0;
+      for (const cell of matrixAudit) {
+        const current = readByLabels(cell.labels, cell.sels);
+        if (current !== null && (current === '' || current === '0') && cell.expected) {
+          if (fillByLabels(cell.labels, cell.expected, cell.sels)) {
+            droppedInPass++;
+            repairedCells++;
+            await sleep(260);
+          }
+        }
+      }
+      if (droppedInPass === 0) break;
+      logStep('Matrix Repair Pass #' + pass + ': Restored ' + droppedInPass + ' dropped cell(s)...');
+      await switchTabAndConfirmSave(['Product Description'], 'Save Repaired Matrix');
+      await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Verify Matrix');
+    }
+
+    const tabSummary = readTabBarSummary();
+
+    // STEP 6: Safe Draft vs. Auto-Send to QC Switch
+    let sentToQc = false;
+    if (d.autoSendToQc) {
+      logStep('Step 6/6: Auto-Send to QC ON — Clicking Send to QC...');
+      const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+      const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && /send\s*to\s*qc|submit\s*for\s*qc/i.test(b.textContent || ''));
+      if (qcBtn) {
+        qcBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
+        qcBtn.click();
+        sentToQc = true;
+        logStep('Sent to Flipkart QC ✅ (' + (tabSummary || (filledFields + ' fields')) + ')');
+      } else {
+        logStep('Form Filled (' + filledFields + ' fields, ' + attachedImages + ' imgs) — Ready for Send to QC');
+      }
+    } else {
+      logStep('Safe Draft Ready (Auto-Send OFF) — ' + filledFields + ' fields, ' + attachedImages + ' imgs' + (tabSummary ? ' | ' + tabSummary : ''));
+    }
+
+    if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
+      window.FlipkartPortalBridge.onAutoFillProgress(filledFields, attachedImages, d.sku || '', tabSummary, repairedCells, sentToQc);
+    }
+    window.__alFiveTabEngineRunning = false;
+  };
+
+  const hasListingFormMounted = () => Boolean(
+    document.querySelector('#upload-image, input[type="file"], input[name*="sku" i], input[placeholder*="SKU" i], input[name*="mrp" i], [role="tab"]')
+  );
+
+  if (hasListingFormMounted()) {
+    runFiveTabAutomation();
+    return;
+  }
+
+  logStep('Waiting for Flipkart Desktop Add Listing form to mount...');
   const observer = new MutationObserver(() => {
-    if (tryInject()) observer.disconnect();
+    if (hasListingFormMounted()) {
+      observer.disconnect();
+      setTimeout(() => runFiveTabAutomation(), 450);
+    }
   });
   if (document.body) observer.observe(document.body, { childList: true, subtree: true });
-  setTimeout(() => observer.disconnect(), 30000);
+  setTimeout(() => {
+    try { observer.disconnect(); } catch (_) {}
+    window.__alFiveTabEngineRunning = false;
+  }, 35000);
 })();`;
 }

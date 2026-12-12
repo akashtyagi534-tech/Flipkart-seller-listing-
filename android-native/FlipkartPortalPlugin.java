@@ -67,6 +67,7 @@ public class FlipkartPortalPlugin extends Plugin {
     private boolean desktopModeEnabled = true;
     private String currentMode = "login";
     private String pendingAutoFillJson = "";
+    private String pendingAutoFillScript = "";
     private String detectedStoreName = "";
     private String detectedCsrfToken = "";
     private String lastVisitedUrl = FLIPKART_ORIGIN;
@@ -235,9 +236,14 @@ public class FlipkartPortalPlugin extends Plugin {
         view.evaluateJavascript(detectJs, null);
     }
 
-    // MutationObserver-powered Auto-Fill Injector: waits until Desktop Add New Listing form inputs mount before injecting!
+    // Real Flipkart 5-Tab Form Automation Injector (executes full JS 5-Tab engine when provided, with observer fallback)
     private void injectAutoFillPayloadWithObserver(WebView view, String payloadJson) {
-        if (view == null || payloadJson == null || payloadJson.isEmpty()) return;
+        if (view == null) return;
+        if (pendingAutoFillScript != null && !pendingAutoFillScript.isEmpty()) {
+            view.evaluateJavascript(pendingAutoFillScript, null);
+            return;
+        }
+        if (payloadJson == null || payloadJson.isEmpty()) return;
         String encoded = Base64.encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
         String js =
                 "(function(){" +
@@ -348,18 +354,51 @@ public class FlipkartPortalPlugin extends Plugin {
         }
 
         @JavascriptInterface
-        public void onAutoFillProgress(int filledFields, int attachedImages, String sku) {
+        public void onAutoFillStep(String stepText) {
             mainHandler.post(() -> {
+                if (stepText == null || stepText.isEmpty()) return;
+                if (statusLabel != null) {
+                    statusLabel.setText(stepText);
+                    statusLabel.setTextColor(Color.parseColor("#A7F3D0"));
+                }
                 if (autoFillPill != null) {
                     autoFillPill.setVisibility(View.VISIBLE);
-                    autoFillPill.setText("Auto-Filled " + filledFields + " fields & " + attachedImages + " images (" + sku + ") — Review & Submit");
+                    autoFillPill.setText(stepText);
+                }
+                JSObject evt = new JSObject();
+                evt.put("stepText", stepText);
+                notifyListeners("autoFillStep", evt);
+            });
+        }
+
+        @JavascriptInterface
+        public void onAutoFillProgress(int filledFields, int attachedImages, String sku, String tabSummary, int repairedCells, boolean sentToQc) {
+            mainHandler.post(() -> {
+                String summaryMsg = (sentToQc ? "Sent to QC ✅ · " : "Validated Draft ✅ · ")
+                        + filledFields + " fields, " + attachedImages + " imgs"
+                        + (repairedCells > 0 ? (" · Repaired " + repairedCells + " cells") : "");
+                if (statusLabel != null) {
+                    statusLabel.setText(summaryMsg);
+                    statusLabel.setTextColor(Color.parseColor("#6EE7B7"));
+                }
+                if (autoFillPill != null) {
+                    autoFillPill.setVisibility(View.VISIBLE);
+                    autoFillPill.setText(summaryMsg + (tabSummary != null && !tabSummary.isEmpty() ? (" | " + tabSummary) : ""));
                 }
                 JSObject evt = new JSObject();
                 evt.put("filledFields", filledFields);
                 evt.put("attachedImages", attachedImages);
                 evt.put("sku", sku);
+                evt.put("tabSummary", tabSummary != null ? tabSummary : "");
+                evt.put("repairedCells", repairedCells);
+                evt.put("sentToQc", sentToQc);
                 notifyListeners("autoFillProgress", evt);
             });
+        }
+
+        @JavascriptInterface
+        public void onAutoFillProgress(int filledFields, int attachedImages, String sku) {
+            onAutoFillProgress(filledFields, attachedImages, sku, "", 0, false);
         }
     }
 
@@ -368,6 +407,7 @@ public class FlipkartPortalPlugin extends Plugin {
         final String targetUrl = call.getString("url", FLIPKART_ORIGIN);
         final String mode = call.getString("mode", "login");
         final String autoFillPayload = call.getString("autoFillPayloadJson", "");
+        final String autoFillScript = call.getString("autoFillScript", "");
         final int listingIndex = call.getInt("listingIndex", 1);
         final int totalListings = call.getInt("totalListings", 1);
         final String storeHint = call.getString("storeHint", "");
@@ -388,6 +428,7 @@ public class FlipkartPortalPlugin extends Plugin {
             desktopModeEnabled = requestDesktop;
             currentMode = mode;
             pendingAutoFillJson = autoFillPayload != null ? autoFillPayload : "";
+            pendingAutoFillScript = autoFillScript != null ? autoFillScript : "";
             if (storeHint != null && !storeHint.isEmpty()) {
                 detectedStoreName = storeHint;
             }
@@ -560,7 +601,7 @@ public class FlipkartPortalPlugin extends Plugin {
                     super.doUpdateVisitedHistory(view, url, isReload);
                     if (url != null) lastVisitedUrl = url;
                     injectDesktopViewportAndTelemetry(view);
-                    if ("autofill".equals(currentMode) && !pendingAutoFillJson.isEmpty()) {
+                    if ("autofill".equals(currentMode) && (!pendingAutoFillScript.isEmpty() || !pendingAutoFillJson.isEmpty())) {
                         injectAutoFillPayloadWithObserver(view, pendingAutoFillJson);
                     }
                 }
@@ -573,7 +614,7 @@ public class FlipkartPortalPlugin extends Plugin {
                     CookieManager.getInstance().flush();
                     injectDesktopViewportAndTelemetry(view);
 
-                    if ("autofill".equals(currentMode) && !pendingAutoFillJson.isEmpty()) {
+                    if ("autofill".equals(currentMode) && (!pendingAutoFillScript.isEmpty() || !pendingAutoFillJson.isEmpty())) {
                         mainHandler.postDelayed(() -> injectAutoFillPayloadWithObserver(view, pendingAutoFillJson), 600);
                     }
                 }

@@ -27,11 +27,15 @@ import {
   subscribeNativePortalEvents,
   subscribeAndroidHardwareBackButton,
   buildFullDataTransferAutoInjectorScript,
+  scrubBrandAndMarketplaceText,
+  parsePackageDimensionsNumeric,
+  parsePackageWeightKg,
 } from './services/flipkartPortalBridge';
 import {
   GEMINI_STUDIO_STYLES,
   generateGeminiStudioStyleImage,
   generateAllFourAiStudioImages,
+  enforceMin1200OnGallery,
 } from './services/geminiStudioImageEngine';
 
 interface BeforeInstallPromptEvent extends Event {
@@ -39,8 +43,8 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const APP_VERSION = '5.3';
-const APP_BUILD_ID = '2026.12.11.53';
+const APP_VERSION = '5.4';
+const APP_BUILD_ID = '2026.12.11.54';
 
 type QcStatus = 'in_preview' | 'passed' | 'failed';
 type RejectionCategory = 'image_badge' | 'duplicate' | 'restricted_keywords' | 'attribute_hsn';
@@ -1041,6 +1045,9 @@ export default function App() {
   const [portalWebViewReloadKey, setPortalWebViewReloadKey] = useState<number>(0);
   const [portalWebViewStatus, setPortalWebViewStatus] = useState<string>('Log in to Flipkart, then tap Back to App');
   const [portalWebViewDesktopMode, setPortalWebViewDesktopMode] = useState<boolean>(true);
+  const [autoSendToQc, setAutoSendToQc] = useState<boolean>(
+    () => localStorage.getItem('al_auto_send_qc') !== 'false'
+  );
   const [portalCsrfToken, setPortalCsrfToken] = useState<string>(
     () => localStorage.getItem('al_portal_csrf') || ''
   );
@@ -1131,6 +1138,10 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('al_silent_auto_update', silentAutoUpdate ? 'true' : 'false');
   }, [silentAutoUpdate]);
+
+  useEffect(() => {
+    localStorage.setItem('al_auto_send_qc', autoSendToQc ? 'true' : 'false');
+  }, [autoSendToQc]);
 
   // Platform Aspect Ratio Auto-Switch: 3:4 Portrait (900x1200) for Myntra, 1:1 Square (1000x1000) for Flipkart/Meesho/Shopify
   useEffect(() => {
@@ -2421,10 +2432,18 @@ export default function App() {
     }
     seenTitlesRef.current.add(cleanTitle.toLowerCase());
 
+    // Flipkart QC Brand & Marketplace Scrubber: strip seller brand & marketplace names from Description & Search Keywords
+    const scrubbedDesc = scrubBrandAndMarketplaceText(cleanDesc, b, 'description');
+    const scrubbedKeywords = scrubBrandAndMarketplaceText(
+      cleanKeywords.replace(/,\s*,+/g, ',').replace(/^,|,$/g, '').trim(),
+      b,
+      'keywords'
+    );
+
     return {
       title: cleanTitle,
-      description: cleanDesc,
-      keywords: cleanKeywords.replace(/,\s*,+/g, ',').replace(/^,|,$/g, '').trim(),
+      description: scrubbedDesc,
+      keywords: scrubbedKeywords,
       overlapPct: maxOverlap,
     };
   };
@@ -4624,9 +4643,19 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       onSessionCaptured: (data) => {
         applyCapturedPortalSession(data, 0);
       },
+      onAutoFillStep: (evt) => {
+        if (evt.stepText) {
+          setPortalAutoFillProgressText(evt.stepText);
+          setPortalWebViewStatus(evt.stepText);
+        }
+      },
       onAutoFillProgress: (evt) => {
-        const msg = `Auto-Filled ${evt.filledFields} fields & ${evt.attachedImages} images (${evt.sku})`;
+        const prefix = evt.sentToQc ? 'Sent to Flipkart QC ✅' : 'Validated Draft Ready ✅';
+        const repairNote = evt.repairedCells ? ` · Repaired ${evt.repairedCells} matrix cell(s)` : '';
+        const tabNote = evt.tabSummary ? ` · ${evt.tabSummary}` : '';
+        const msg = `${prefix} (${evt.filledFields} fields, ${evt.attachedImages} imgs${repairNote}${tabNote})`;
         setPortalAutoFillProgressText(msg);
+        setPortalWebViewStatus(msg);
         showToast(`⚡ ${msg}`, 'success');
       },
     });
@@ -4783,29 +4812,41 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     showToast(`Logged out of ${platform} Seller Hub session. Tap Login anytime to switch account.`, 'info');
   };
 
-  // Build full 4-Image + AI Catalog Payload for Direct Portal Upload & Live WebView DataTransfer Auto-Injector
+  // Build full 4-Image (1200x1200) + Brand-Scrubbed 5-Tab Catalog Payload for Direct Portal Upload & Auto-Injector
   const buildPortalAutoFillPayload = (
     item: GeneratedListing,
     images: string[]
-  ): PortalAutoFillPayload => ({
-    sku: item.sku,
-    title: item.title,
-    brand: brandName.trim() || 'Generic',
-    category: item.categoryName || autoFillInfo?.category || 'General',
-    mrp: item.mrp,
-    sellingPrice: item.price,
-    stock: item.stockQty || stockQty || '50',
-    hsn: hsnCode || '33049990',
-    gst: gstPercent || '18',
-    weight: item.packageWeight || packageWeight,
-    dimensions: item.packageDimensions || packageDimensions,
-    origin: item.countryOfOrigin || countryOfOrigin,
-    shelfLife: item.shelfLife || shelfLife,
-    bulletPoints: item.bulletPoints || [],
-    description: item.description,
-    keywords: item.keywords,
-    images: images.slice(0, 4),
-  });
+  ): PortalAutoFillPayload => {
+    const cleanBrand = brandName.trim() || 'Generic';
+    const rawDims = item.packageDimensions || packageDimensions;
+    const rawWeight = item.packageWeight || packageWeight;
+    const dims = parsePackageDimensionsNumeric(rawDims);
+    return {
+      sku: item.sku,
+      title: item.title,
+      brand: cleanBrand,
+      category: item.categoryName || autoFillInfo?.category || 'General',
+      mrp: item.mrp,
+      sellingPrice: item.price,
+      stock: item.stockQty || stockQty || '50',
+      procurementSla: '2',
+      hsn: hsnCode || '33049990',
+      gst: gstPercent || '18',
+      weight: rawWeight,
+      dimensions: rawDims,
+      packageLength: dims.length,
+      packageBreadth: dims.breadth,
+      packageHeight: dims.height,
+      packageWeightKg: parsePackageWeightKg(rawWeight),
+      origin: item.countryOfOrigin || countryOfOrigin,
+      shelfLife: item.shelfLife || shelfLife,
+      bulletPoints: item.bulletPoints || [],
+      description: scrubBrandAndMarketplaceText(item.description, cleanBrand, 'description'),
+      keywords: scrubBrandAndMarketplaceText(item.keywords, cleanBrand, 'keywords'),
+      images: images.slice(0, 4),
+      autoSendToQc,
+    };
+  };
 
   // Build 1-Tap Live Portal Auto-Fill & 4-Image DataTransfer JS Payload
   const buildPortalAutoFillScript = (item: GeneratedListing, images: string[] = []): string => {
@@ -4813,29 +4854,43 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     return buildFullDataTransferAutoInjectorScript(buildPortalAutoFillPayload(item, resolvedImages));
   };
 
-  // Prepare all 4 high-res Flipkart QC Commercial Photos in memory (prefers real 1000x1000 Gemini AI photos!)
+  // Prepare all 4 high-res Flipkart QC Commercial Photos + Mandatory 1200x1200 Upscale Guard (>=1100px QC rule!)
   const renderFourAnglesForPortal = async (item: GeneratedListing): Promise<string[]> => {
     const cachedAi = aiStudioImagesRef.current;
+    const ratio: ImageAspectRatio = item.aspectRatio || imageAspectRatio;
+    let raw4: string[] = [];
+
     if (baseImage || cachedAi.filter(Boolean).length > 0) {
       const decodedImg = baseImage ? await getActiveStudioImage(baseImage) : null;
-      const ratio = item.aspectRatio || imageAspectRatio;
-      return Array.from({ length: Math.max(4, item.photosCount) }, (_, aIdx) => {
+      raw4 = Array.from({ length: Math.max(4, item.photosCount) }, (_, aIdx) => {
         if (cachedAi[aIdx]) return cachedAi[aIdx];
         if (!baseImage) return item.angleThumbs?.[aIdx] || item.microThumb || '';
         return renderAngleFromCachedImg(decodedImg, baseImage, aIdx, item.index, {
           pureWhiteMainImage: true,
           cropVariantOffset: item.cropVariantOffset,
           aspectRatio: ratio,
-          size: ratio === '3:4' ? 900 : 1000,
-          quality: 0.9,
+          size: 1200,
+          quality: 0.92,
           angleSeed: angleSeeds[aIdx] || 0,
         });
       });
+    } else if (item.angleThumbs?.length) {
+      raw4 = item.angleThumbs;
     }
-    return item.angleThumbs?.length ? item.angleThumbs : [];
+
+    if (raw4.length === 0) return [];
+    // Mandatory 1200x1200 Resolution Guard: upscales any image <1100px cleanly before Flipkart upload
+    const guarded = await enforceMin1200OnGallery(raw4.slice(0, 4), ratio);
+    if (guarded.upscaledCount > 0) {
+      showToast(
+        `🛡️ 1200×1200 QC Guard upscaled ${guarded.upscaledCount} photo(s) above Flipkart's 1100px minimum.`,
+        'info'
+      );
+    }
+    return guarded.images;
   };
 
-  // Smart Live WebView Auto-Injector Fallback (Opens Desktop Flipkart Add New Listing + MutationObserver 4-Image DataTransfer)
+  // Smart Live WebView Auto-Injector Fallback (Desktop Flipkart 5-Tab Form Engine + Sequential 1200x1200 Upload)
   const launchLiveWebViewAutoInjector = async (
     item: GeneratedListing,
     rendered4: string[],
@@ -4848,7 +4903,9 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     const payload = buildPortalAutoFillPayload(item, rendered4);
 
     setPortalAutoFillBatchPos({ current: listingIndex, total: totalListings });
-    setPortalAutoFillProgressText(`Auto-Filling Listing ${listingIndex} of ${totalListings}...`);
+    setPortalAutoFillProgressText(
+      `5-Tab Engine (${autoSendToQc ? 'Auto-Send QC' : 'Safe Draft'}): Listing ${listingIndex}/${totalListings}...`
+    );
 
     if (isNativeAndroidCapacitor()) {
       const opened = await openNativeEmbeddedPortalWebView({
@@ -4859,6 +4916,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         totalListings,
         storeHint: portalSessionStore || sellerAccountName,
         desktopMode: portalWebViewDesktopMode,
+        autoSendToQc,
       });
       if (opened) return;
     }
@@ -5788,7 +5846,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-1.5 text-xs font-bold text-white">
                         <Sparkles className="w-4 h-4 text-amber-300 shrink-0" />
-                        <span>4-Style Gemini Vision AI Photo Studio (1000×1000 QC)</span>
+                        <span>4-Style Gemini Vision AI Photo Studio (1200×1200 QC Guard)</span>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {aiStudioGenerating ? (
@@ -6562,6 +6620,29 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     checked={lockProductDesign}
                     onChange={(e) => setLockProductDesign(e.target.checked)}
                     className="w-5 h-5 accent-indigo-500 shrink-0"
+                  />
+                </label>
+
+                {/* Safe Draft vs. Auto-Send to QC Switch (Real Flipkart 5-Tab Form Engine) */}
+                <label className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3 cursor-pointer">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-emerald-100 flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>
+                        Auto-Send to QC: {autoSendToQc ? 'ON (1-Click Publish)' : 'OFF (Safe Validated Draft)'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">
+                      {autoSendToQc
+                        ? '5-Tab Engine uploads 4× 1200px photos sequentially, scrubs brand from keywords/description, repairs matrix cells & clicks Send to QC.'
+                        : 'Fills all 5 Flipkart tabs, verifies matrix read-back & stops on an all-green draft so you can review before clicking Send to QC.'}
+                    </div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={autoSendToQc}
+                    onChange={(e) => setAutoSendToQc(e.target.checked)}
+                    className="w-5 h-5 accent-emerald-500 shrink-0"
                   />
                 </label>
 
@@ -8172,6 +8253,21 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
 
             {/* Right: Reload & Close Buttons */}
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setAutoSendToQc((v) => !v)}
+                className={`min-h-[36px] px-2.5 rounded-lg border text-[11px] font-extrabold hidden sm:inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                  autoSendToQc
+                    ? 'bg-indigo-500/25 hover:bg-indigo-500/35 border-indigo-400/55 text-indigo-100'
+                    : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-100'
+                }`}
+                title="Toggle 1-Click Send to QC vs. Stop on Validated Draft"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                <span className="whitespace-nowrap">
+                  {autoSendToQc ? 'Auto-QC: ON' : 'Safe Draft'}
+                </span>
+              </button>
               <button
                 type="button"
                 onClick={() => setPortalWebViewDesktopMode((v) => !v)}

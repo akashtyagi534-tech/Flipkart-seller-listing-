@@ -73,7 +73,7 @@ jobs:
           # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
           APP_GRADLE="android/app/build.gradle"
           if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
-            sed -i 's|versionName "1.0"|versionName "5.3"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+            sed -i 's|versionName "1.0"|versionName "5.4"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
           fi
 
           # Copy native FlipkartPortalPlugin (Desktop Chrome 131 UA + 1280px Viewport + MutationObserver 4-Image DataTransfer Auto-Injector)
@@ -216,15 +216,15 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.3.${{ github.run_number }}
-          name: Auto-Lister Pro Max v5.3 (Build #${{ github.run_number }})
+          tag_name: v5.4.${{ github.run_number }}
+          name: Auto-Lister Pro Max v5.4 (Build #${{ github.run_number }})
           body: |
             Automated 64-bit CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
 
-            - **Desktop Chrome 131 User-Agent + 1280px Viewport Fix**: Eliminates Flipkart Seller Hub's *"We will be back soon / Request desktop site"* block with a visible **Desktop Mode: ON** toggle on the floating WebView top control bar.
-            - **Real 4-Style Gemini Vision AI Photo Engine (1000×1000)**: Generates 4 genuinely distinct commercial product images using your Gemini API keys with 429 rotation — Studio Hero (`#FFFFFF` QC), 45° Luxury Editorial, Benefits Infographic Poster, and Real-Life Lifestyle Action Scene.
-            - **MutationObserver 4-Image DataTransfer Auto-Injector**: Waits until Flipkart's desktop Add New Listing inputs render, then attaches all 4 AI photos plus Title, SKU, HSN, MRP, Selling Price & Description.
-            - **3 Practical Free AIs Vault**: Google Gemini, OpenRouter Free & Groq Free with automatic key rotation, Direct MRP/Selling Price only & Smart Variation Brain.
+            - **Desktop Chrome 131 User-Agent + 1280px Viewport**: Bypasses Flipkart's mobile block with a sticky **← Back & Save** bar, **Desktop Mode: ON** toggle, and hardware Back button intercept.
+            - **4-Style Gemini Vision AI Photo Studio + Mandatory 1200×1200 Upscale Guard**: Generates Pure White QC Hero, 45° Luxury Editorial, Benefits Infographic, and Real-Life Lifestyle photos and automatically upscales any image below 1100px to crisp 1200×1200 px.
+            - **Real Flipkart 5-Tab Form Automation Engine**: Label-based field addressing, sequential 1-by-1 `#upload-image` uploads, tab-switch saves with `(filled/total)` read-back, individual `Enter`-dispatched keyword pills, automatic brand/marketplace scrubbing, grouped numeric & Variant Matrix read-back auto-repair, and an **Auto-Send to QC** vs. **Safe Draft** toggle.
+            - **3 Practical Free AIs Vault**: Google Gemini, OpenRouter Free & Groq Free with automatic 429 rotation, direct MRP/Selling Price only & Smart Variation Brain.
             - **Android 64-Bit APK (Direct Install — No Unzip Needed)**: Download `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
@@ -241,5 +241,5 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Tap below on your phone to download and install the direct \`.apk\` file without extracting any \`.zip\`:" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v5.3.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v5.4.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
           echo "- **[Open GitHub Releases Page](https://github.com/${{ github.repository }}/releases/latest)**" >> "$GITHUB_STEP_SUMMARY"

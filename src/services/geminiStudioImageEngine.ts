@@ -107,7 +107,65 @@ async function prepareReferenceImageForGemini(dataUrl: string): Promise<{ mimeTy
 }
 
 /**
- * Normalizes any Gemini-returned image to exact Flipkart QC dimensions (1000x1000 for 1:1 or 900x1200 for 3:4).
+ * High-quality progressive bicubic canvas scaler (multi-step when upscaling >1.4x to avoid blur/aliasing)
+ * so every image sent to Flipkart meets or exceeds the mandatory 1200x1200 QC resolution threshold.
+ */
+function drawProgressiveHighQuality(
+  img: HTMLImageElement,
+  targetW: number,
+  targetH: number,
+  pureWhiteBg: boolean
+): string {
+  const iw = img.naturalWidth || img.width || targetW;
+  const ih = img.naturalHeight || img.height || targetH;
+
+  // Step 1: If upscaling significantly (< 75% of target), do an intermediate pass first for cleaner edges
+  let sourceCanvas: HTMLCanvasElement | HTMLImageElement = img;
+  let curW = iw;
+  let curH = ih;
+
+  if (Math.max(curW, curH) < Math.max(targetW, targetH) * 0.72) {
+    const midW = Math.round((curW + targetW) / 2);
+    const midH = Math.round((curH + targetH) / 2);
+    const midCanvas = document.createElement('canvas');
+    midCanvas.width = midW;
+    midCanvas.height = midH;
+    const midCtx = midCanvas.getContext('2d');
+    if (midCtx) {
+      midCtx.imageSmoothingEnabled = true;
+      midCtx.imageSmoothingQuality = 'high';
+      midCtx.fillStyle = '#ffffff';
+      midCtx.fillRect(0, 0, midW, midH);
+      midCtx.drawImage(img, 0, 0, midW, midH);
+      sourceCanvas = midCanvas;
+      curW = midW;
+      curH = midH;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return '';
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, targetW, targetH);
+
+  // Contain-fill for #1 pure white hero (preserves exact margin), cover-fill for editorial/infographic/lifestyle
+  const scale = pureWhiteBg
+    ? Math.min(targetW / curW, targetH / curH)
+    : Math.max(targetW / curW, targetH / curH);
+  const dw = curW * scale;
+  const dh = curH * scale;
+  ctx.drawImage(sourceCanvas, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+  return canvas.toDataURL('image/jpeg', 0.93);
+}
+
+/**
+ * Normalizes any Gemini-returned image to crisp Flipkart QC resolution (1200x1200 for 1:1 or 1200x1600 for 3:4).
  */
 async function normalizeToMarketplaceResolution(
   rawDataUrl: string,
@@ -119,29 +177,10 @@ async function normalizeToMarketplaceResolution(
     const img = new Image();
     img.onload = () => {
       try {
-        const targetW = aspectRatio === '3:4' ? 900 : 1000;
-        const targetH = aspectRatio === '3:4' ? 1200 : 1000;
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          resolve(rawDataUrl);
-          return;
-        }
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, targetW, targetH);
-
-        const iw = img.naturalWidth || targetW;
-        const ih = img.naturalHeight || targetH;
-        // Cover-fill for editorial/infographic/lifestyle, clean contain-fill for #1 pure white hero
-        const scale = pureWhiteBg
-          ? Math.min(targetW / iw, targetH / ih)
-          : Math.max(targetW / iw, targetH / ih);
-        const dw = iw * scale;
-        const dh = ih * scale;
-        ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
-        resolve(canvas.toDataURL('image/jpeg', 0.92));
+        const targetW = 1200;
+        const targetH = aspectRatio === '3:4' ? 1600 : 1200;
+        const out = drawProgressiveHighQuality(img, targetW, targetH, pureWhiteBg);
+        resolve(out || rawDataUrl);
       } catch {
         resolve(rawDataUrl);
       }
@@ -149,6 +188,75 @@ async function normalizeToMarketplaceResolution(
     img.onerror = () => resolve(rawDataUrl);
     img.src = rawDataUrl;
   });
+}
+
+export interface ResolutionGuardResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  upscaled: boolean;
+}
+
+/**
+ * Mandatory 1200x1200 Flipkart QC Resolution Guard:
+ * Measures any image before Flipkart upload and upscales any image below 1100px minimum
+ * cleanly to 1200x1200 (1:1) or 1200x1600 (3:4) using high-quality progressive bicubic scaling.
+ */
+export async function ensureMin1200Resolution(
+  dataUrl: string,
+  aspectRatio: '1:1' | '3:4' = '1:1',
+  pureWhiteBg = false
+): Promise<ResolutionGuardResult> {
+  if (!dataUrl || typeof window === 'undefined') {
+    return { dataUrl, width: 1200, height: aspectRatio === '3:4' ? 1600 : 1200, upscaled: false };
+  }
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const iw = img.naturalWidth || img.width || 0;
+      const ih = img.naturalHeight || img.height || 0;
+      const minRequired = 1100;
+      if (iw >= minRequired && ih >= minRequired) {
+        resolve({ dataUrl, width: iw, height: ih, upscaled: false });
+        return;
+      }
+      try {
+        const targetW = 1200;
+        const targetH = aspectRatio === '3:4' ? 1600 : 1200;
+        const upscaledUrl = drawProgressiveHighQuality(img, targetW, targetH, pureWhiteBg);
+        resolve({
+          dataUrl: upscaledUrl || dataUrl,
+          width: targetW,
+          height: targetH,
+          upscaled: Boolean(upscaledUrl),
+        });
+      } catch {
+        resolve({ dataUrl, width: iw, height: ih, upscaled: false });
+      }
+    };
+    img.onerror = () =>
+      resolve({ dataUrl, width: 1200, height: aspectRatio === '3:4' ? 1600 : 1200, upscaled: false });
+    img.src = dataUrl;
+  });
+}
+
+/**
+ * Runs the 1200x1200 QC Resolution Guard across all 4 studio images before Flipkart Portal upload.
+ */
+export async function enforceMin1200OnGallery(
+  images: string[],
+  aspectRatio: '1:1' | '3:4' = '1:1'
+): Promise<{ images: string[]; upscaledCount: number }> {
+  let upscaledCount = 0;
+  const guarded = await Promise.all(
+    images.map(async (src, idx) => {
+      const res = await ensureMin1200Resolution(src, aspectRatio, idx === 0);
+      if (res.upscaled) upscaledCount += 1;
+      return res.dataUrl;
+    })
+  );
+  return { images: guarded, upscaledCount };
 }
 
 function buildFourStylePrompt(params: GenerateStudioImageParams): string {
