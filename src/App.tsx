@@ -43,8 +43,8 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const APP_VERSION = '5.4';
-const APP_BUILD_ID = '2026.12.11.54';
+const APP_VERSION = '5.5';
+const APP_BUILD_ID = '2026.12.11.55';
 
 type QcStatus = 'in_preview' | 'passed' | 'failed';
 type RejectionCategory = 'image_badge' | 'duplicate' | 'restricted_keywords' | 'attribute_hsn';
@@ -1836,7 +1836,7 @@ export default function App() {
     });
   };
 
-  // Generate ALL 4 Genuinely Distinct Commercial AI Product Photos via User's Google Gemini API Keys
+  // Generate ALL 4 Genuinely Distinct 1200x1200 Commercial Photos (Gemini Vision AI + Automatic 429 Offline Studio Compositor Fallback)
   const handleGenerateAllFourAiStudioImages = async (
     forceRegen = false
   ): Promise<string[]> => {
@@ -1844,18 +1844,9 @@ export default function App() {
       if (forceRegen) showToast('Pehle product ki 1 reference photo upload karein!', 'warning');
       return [];
     }
-    const keys = parseKeys(geminiKeys);
-    if (keys.length === 0) {
-      const msg =
-        'Add at least 1 free Google Gemini API Key in Tab 2 (Multi-AI Keys) to generate 4 genuinely distinct AI commercial photos.';
-      setAiStudioError(msg);
-      if (forceRegen) {
-        showToast(msg, 'warning');
-      }
-      return aiStudioImagesRef.current;
-    }
-
     if (aiStudioGenerating) return aiStudioImagesRef.current;
+
+    const keys = parseKeys(geminiKeys);
     setAiStudioGenerating(true);
     setAiStudioGeneratingSlot(0);
     setAiStudioError('');
@@ -1868,7 +1859,9 @@ export default function App() {
     }
 
     const collected: string[] = [...aiStudioImagesRef.current];
-    let successCount = 0;
+    let realAiCount = 0;
+    let offlineCount = 0;
+    let hit429 = false;
     let firstErr = '';
 
     try {
@@ -1886,8 +1879,10 @@ export default function App() {
         },
         (styleIndex, res) => {
           setAiStudioGeneratingSlot(styleIndex < 3 ? styleIndex + 1 : null);
-          if (res.isRealAi && res.dataUrl) {
-            successCount += 1;
+          if (res.dataUrl) {
+            if (res.isRealAi) realAiCount += 1;
+            else offlineCount += 1;
+            if (res.rateLimited) hit429 = true;
             collected[styleIndex] = res.dataUrl;
             aiStudioImagesRef.current = [...collected];
             setAiStudioImages([...collected]);
@@ -1901,35 +1896,45 @@ export default function App() {
               next[styleIndex] = res.dataUrl;
               return next;
             });
-          } else if (res.error && !firstErr) {
+          }
+          if (res.error && !firstErr) {
             firstErr = res.error;
           }
         }
       );
 
       results.forEach((res, idx) => {
-        if (res?.isRealAi && res.dataUrl) {
+        if (res?.dataUrl) {
           collected[idx] = res.dataUrl;
         }
       });
       aiStudioImagesRef.current = [...collected];
       setAiStudioImages([...collected]);
 
-      if (successCount > 0) {
-        setAiStudioError(
-          successCount < 4 && firstErr
-            ? `Generated ${successCount}/4 AI photos (${firstErr}). Tap Regen on any remaining slot.`
-            : ''
-        );
-        showToast(
-          `✨ Generated ${successCount}/4 Real Gemini Vision AI Commercial Photos (1000x1000)!`,
-          'success'
-        );
-      } else {
-        const errMsg = firstErr || 'Gemini Vision image generation did not return an image. Check API key quota.';
-        setAiStudioError(errMsg);
-        if (forceRegen) {
-          showToast(`Gemini AI Photo Engine: ${errMsg}`, 'warning');
+      const totalReady = collected.filter(Boolean).length;
+      if (realAiCount === 4) {
+        setAiStudioError('');
+        showToast('✨ Generated 4/4 Real Gemini Vision AI Commercial Photos (1200×1200 QC)!', 'success');
+      } else if (totalReady > 0) {
+        if (hit429) {
+          setAiStudioError(
+            `Gemini API hit 429 rate-limit — generated ${offlineCount} distinct 1200×1200 Offline Studio photo(s) automatically (Zero blank slots!). Tap Regen anytime to retry Gemini.`
+          );
+          showToast(`⚡ Gemini 429 Fallback: All ${totalReady}/4 distinct 1200×1200 Studio Photos ready!`, 'success');
+        } else if (keys.length === 0) {
+          setAiStudioError(
+            '4/4 1200×1200 Offline Studio Photos Ready. Add a free Google Gemini API Key in Tab 2 to also enable Gemini Vision AI rendering.'
+          );
+          if (forceRegen) {
+            showToast('✨ Generated 4/4 distinct 1200×1200 Offline Studio Photos!', 'success');
+          }
+        } else {
+          setAiStudioError(
+            firstErr
+              ? `Generated ${realAiCount}/4 Gemini AI + ${offlineCount}/4 Offline 1200px Studio photos (${firstErr}).`
+              : ''
+          );
+          showToast(`✨ All ${totalReady}/4 distinct 1200×1200 Commercial Photos Ready!`, 'success');
         }
       }
       return collected;
@@ -1939,7 +1944,7 @@ export default function App() {
     }
   };
 
-  // Reset AI Studio cache when user uploads a brand new base photo & auto-trigger real 4-style Gemini generation if key exists
+  // Reset Studio cache on new base photo & auto-generate all 4 distinct 1200x1200 commercial styles (Gemini AI or Offline Studio Compositor)
   useEffect(() => {
     if (!baseImage) {
       aiStudioImagesRef.current = [];
@@ -1955,12 +1960,11 @@ export default function App() {
       setAiStudioEngines([]);
       setAiStudioError('');
     }
-    const keys = parseKeys(geminiKeys);
-    if (keys.length > 0 && lastAiBaseImageRef.current !== baseImage) {
+    if (lastAiBaseImageRef.current !== baseImage) {
       lastAiBaseImageRef.current = baseImage;
       const autoTimer = window.setTimeout(() => {
         handleGenerateAllFourAiStudioImages(false);
-      }, 350);
+      }, 300);
       return () => window.clearTimeout(autoTimer);
     }
   }, [baseImage, geminiKeys]);
@@ -2030,9 +2034,10 @@ export default function App() {
       const ratio: ImageAspectRatio =
         targetListing?.aspectRatio || (platform === 'Myntra' ? '3:4' : imageAspectRatio);
       const keys = parseKeys(geminiKeys);
-      let realAiUrl = '';
+      let generatedUrl = '';
+      let usedRealAi = false;
 
-      if (keys.length > 0 && angleIdx < 4) {
+      if (angleIdx < 4) {
         const res = await generateGeminiStudioStyleImage({
           baseImageDataUrl: baseImage,
           styleIndex: angleIdx,
@@ -2046,10 +2051,11 @@ export default function App() {
           keyStartOffset: angleIdx + nextSeed,
           variationSeed: nextSeed,
         });
-        if (res.isRealAi && res.dataUrl) {
-          realAiUrl = res.dataUrl;
+        if (res.dataUrl) {
+          generatedUrl = res.dataUrl;
+          usedRealAi = res.isRealAi;
           const nextAi = [...aiStudioImagesRef.current];
-          nextAi[angleIdx] = realAiUrl;
+          nextAi[angleIdx] = generatedUrl;
           aiStudioImagesRef.current = nextAi;
           setAiStudioImages(nextAi);
           setAiStudioEngines((prev) => {
@@ -2057,18 +2063,19 @@ export default function App() {
             copy[angleIdx] = res.engine;
             return copy;
           });
-          setAiStudioError('');
-        } else if (res.error) {
-          setAiStudioError(res.error);
-          showToast(`Gemini AI Regen note: ${res.error}`, 'warning');
+          if (res.isRealAi) {
+            setAiStudioError('');
+          } else if (res.rateLimited) {
+            setAiStudioError('Gemini 429 rate-limit — refreshed via 1200×1200 Offline Studio Compositor.');
+          }
         }
       }
 
-      const studioImg = realAiUrl ? null : await getActiveStudioImage(baseImage);
+      const studioImg = generatedUrl ? null : await getActiveStudioImage(baseImage);
 
       // Update live Tab 1 studio strip preview immediately
       const freshStripPreview =
-        realAiUrl ||
+        generatedUrl ||
         renderAngleFromCachedImg(studioImg, baseImage, angleIdx, 1, {
           pureWhiteMainImage: true,
           aspectRatio: ratio,
@@ -2085,13 +2092,13 @@ export default function App() {
       // If Preview Modal is open for a specific listing, regenerate that full-res angle live too
       if (targetListing) {
         const freshFull =
-          realAiUrl ||
+          generatedUrl ||
           renderAngleFromCachedImg(studioImg, baseImage, angleIdx, targetListing.index, {
             pureWhiteMainImage: targetListing.pureWhiteMainImage,
             cropVariantOffset: targetListing.cropVariantOffset,
             aspectRatio: ratio,
-            size: ratio === '3:4' ? 900 : 1000,
-            quality: 0.9,
+            size: 1200,
+            quality: 0.92,
             angleSeed: nextSeed,
           });
         setPreviewImages((prev) => {
@@ -2100,8 +2107,8 @@ export default function App() {
           return copy;
         });
 
-        const freshThumb = realAiUrl
-          ? await createCompactThumbFromDataUrl(realAiUrl, 132, 0.74)
+        const freshThumb = generatedUrl
+          ? await createCompactThumbFromDataUrl(generatedUrl, 132, 0.74)
           : renderAngleFromCachedImg(studioImg, baseImage, angleIdx, targetListing.index, {
               pureWhiteMainImage: targetListing.pureWhiteMainImage,
               cropVariantOffset: targetListing.cropVariantOffset,
@@ -2126,10 +2133,10 @@ export default function App() {
 
       const label = GEMINI_STUDIO_STYLES[angleIdx]?.name || ANGLE_LABELS[angleIdx]?.name || `Style #${angleIdx + 1}`;
       showToast(
-        realAiUrl
-          ? `✨ Gemini Vision generated a brand new ${label} AI photo!`
-          : `Refreshed ${label} studio preview (add Gemini Key in Tab 2 for real AI generation).`,
-        realAiUrl ? 'success' : 'info'
+        usedRealAi
+          ? `✨ Gemini Vision generated a brand new ${label} 1200×1200 AI photo!`
+          : `✨ Refreshed ${label} via 1200×1200 Studio Compositor!`,
+        'success'
       );
     } finally {
       window.setTimeout(() => setRegeneratingAngleIdx(null), 160);
@@ -5852,15 +5859,15 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                         {aiStudioGenerating ? (
                           <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-200 bg-amber-500/15 border border-amber-400/40 px-2 py-0.5 rounded-md">
                             <Loader2 className="w-3 h-3 animate-spin" />
-                            Generating AI Photo #{(aiStudioGeneratingSlot ?? 0) + 1}/4...
+                            Generating Style #{(aiStudioGeneratingSlot ?? 0) + 1}/4...
                           </span>
                         ) : aiStudioImages.filter(Boolean).length === 4 ? (
                           <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-400/35 px-2 py-0.5 rounded-md">
-                            4 Real AI Photos Ready ✨
+                            4/4 1200px Studio Photos Ready ✨
                           </span>
                         ) : (
                           <span className="text-[10px] font-bold text-indigo-200 bg-indigo-500/15 border border-indigo-400/35 px-2 py-0.5 rounded-md">
-                            {aiStudioImages.filter(Boolean).length}/4 Real AI Photos
+                            {aiStudioImages.filter(Boolean).length}/4 Studio Photos
                           </span>
                         )}
                         <button
@@ -5876,8 +5883,8 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                           )}
                           <span>
                             {aiStudioImages.filter(Boolean).length === 4
-                              ? 'Regenerate All 4 AI Photos'
-                              : 'Generate 4 Real AI Photos'}
+                              ? 'Regenerate All 4 Styles'
+                              : 'Generate All 4 Styles'}
                           </span>
                         </button>
                       </div>
@@ -5909,12 +5916,14 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                         const isRegen =
                           regeneratingAngleIdx === idx ||
                           (aiStudioGenerating && !aiStudioImages[idx]);
-                        const isRealAi = Boolean(aiStudioImages[idx]);
+                        const hasStudioImg = Boolean(aiStudioImages[idx]);
+                        const engineTag = aiStudioEngines[idx] || '';
+                        const isGeminiVision = hasStudioImg && /gemini/i.test(engineTag);
                         return (
                           <div
                             key={idx}
                             className={`rounded-xl bg-slate-900 border overflow-hidden flex flex-col ${
-                              isRealAi ? 'border-emerald-500/45' : 'border-slate-800'
+                              hasStudioImg ? 'border-emerald-500/45' : 'border-slate-800'
                             }`}
                           >
                             <div className="relative aspect-square bg-white overflow-hidden">
@@ -5930,13 +5939,15 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                               </span>
                               <span
                                 className={`absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded text-[8px] font-extrabold ${
-                                  isRealAi
+                                  isGeminiVision
                                     ? 'bg-emerald-600/95 text-white'
+                                    : hasStudioImg
+                                    ? 'bg-indigo-600/95 text-white'
                                     : 'bg-slate-900/80 text-slate-200'
                                 }`}
-                                title={aiStudioEngines[idx] || styleMeta.badge}
+                                title={engineTag || styleMeta.badge}
                               >
-                                {isRealAi ? 'AI ✨' : styleMeta.badge}
+                                {isGeminiVision ? 'Gemini AI ✨' : hasStudioImg ? '1200px ✓' : styleMeta.badge}
                               </span>
                               {isRegen && (
                                 <div className="absolute inset-0 bg-slate-950/55 flex flex-col items-center justify-center gap-1 text-white">

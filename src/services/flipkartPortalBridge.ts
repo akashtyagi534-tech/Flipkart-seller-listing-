@@ -400,11 +400,36 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     .filter((k) => k.length >= 3)
     .slice(0, 10);
 
+  // Derive best vertical/category search query for Flipkart's Select Vertical step
+  const rawCat = (payload.category || '').trim();
+  const rawProd = (payload.title || '').toLowerCase();
+  const verticalQuery =
+    rawCat && !/^general/i.test(rawCat)
+      ? rawCat
+      : /massage\s*oil|body\s*oil|herbal\s*oil|ayurvedic\s*oil|turner\s*oil|pain\s*oil/.test(rawProd)
+      ? 'Massage Oils'
+      : /hair\s*oil/.test(rawProd)
+      ? 'Hair Oil'
+      : /face\s*cream|moisturiz|lotion/.test(rawProd)
+      ? 'Moisturizer'
+      : /shampoo/.test(rawProd)
+      ? 'Shampoo'
+      : /kurti|kurta/.test(rawProd)
+      ? 'Kurtas'
+      : /t-?shirt/.test(rawProd)
+      ? 'T-Shirts'
+      : /bottle|flask/.test(rawProd)
+      ? 'Water Bottles'
+      : /earbud|headphone|bluetooth/.test(rawProd)
+      ? 'Headset'
+      : (payload.title || 'Body Oil').split(/\s+/).slice(0, 2).join(' ');
+
   const safePayload = {
     sku: payload.sku,
     title: payload.title,
     brand: payload.brand,
     category: payload.category,
+    verticalQuery,
     mrp: payload.mrp,
     sellingPrice: payload.sellingPrice,
     stock: payload.stock || '50',
@@ -487,6 +512,32 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     }
   };
 
+  const clickClickable = (el) => {
+    if (!el) return false;
+    const target = el.closest('button, a, [role="button"], li') || el;
+    if (!isVisible(target)) return false;
+    try {
+      target.scrollIntoView({ block: 'center', behavior: 'instant' });
+      target.click();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const findVisibleByRegex = (regex, selectors = 'button, a, span, div[role="button"], li, div') => {
+    const nodes = Array.from(document.querySelectorAll(selectors));
+    for (const el of nodes) {
+      if (!isVisible(el)) continue;
+      if (el.children.length > 4) continue;
+      const txt = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (txt.length <= 70 && regex.test(txt)) {
+        return el;
+      }
+    }
+    return null;
+  };
+
   // 1. LABEL-BASED FIELD ADDRESSING (Zero brittle positional indexes!)
   const findControlByLabels = (labelCandidates, fallbackSelectors = []) => {
     const targets = labelCandidates.map(norm);
@@ -500,12 +551,10 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         const txt = norm(node.textContent);
         if (!txt || txt.length > 60) continue;
         if (txt === target || txt.startsWith(target + ' ') || (target.length >= 6 && txt.includes(target))) {
-          // Case A: <label for="id">
           if (node.tagName === 'LABEL' && node.getAttribute('for')) {
             const byFor = document.getElementById(node.getAttribute('for'));
             if (byFor && isVisible(byFor)) return byFor;
           }
-          // Case B: Closest field wrapper / row / table cell
           let parent = node.parentElement;
           for (let depth = 0; depth < 4 && parent; depth++) {
             const ctrl = parent.querySelector(
@@ -518,7 +567,6 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       }
     }
 
-    // Attribute / aria-label / placeholder fallback
     for (const sel of fallbackSelectors) {
       const el = document.querySelector(sel);
       if (el && isVisible(el)) return el;
@@ -706,7 +754,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     for (const field of dimQueue) {
       if (fillByLabels(field.labels, field.val, field.sels)) {
         count++;
-        await sleep(260); // Mandatory settle delay so grouped React state doesn't overwrite earlier values
+        await sleep(260);
       }
     }
     return count;
@@ -753,7 +801,6 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     logStep('Step 5/6: Variant Matrix Tab-Switch Save & Read-Back Repair...');
     await switchTabAndConfirmSave(['Variant Matrix', 'Variant', 'Variants'], 'Variant Matrix');
     await sleep(450);
-    // Bounce back to Price, Stock & Shipping to force save & audit dropped cells
     await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
     await sleep(450);
 
@@ -794,7 +841,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     if (d.autoSendToQc) {
       logStep('Step 6/6: Auto-Send to QC ON — Clicking Send to QC...');
       const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-      const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && /send\s*to\s*qc|submit\s*for\s*qc/i.test(b.textContent || ''));
+      const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && /send\\s*to\\s*qc|submit\\s*for\\s*qc/i.test(b.textContent || ''));
       if (qcBtn) {
         qcBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
         qcBtn.click();
@@ -813,26 +860,169 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     window.__alFiveTabEngineRunning = false;
   };
 
-  const hasListingFormMounted = () => Boolean(
-    document.querySelector('#upload-image, input[type="file"], input[name*="sku" i], input[placeholder*="SKU" i], input[name*="mrp" i], [role="tab"]')
-  );
+  // Detect ONLY when the ACTUAL 5-Tab Add Single Listing Form is mounted (NOT the My Listings dashboard!)
+  const hasListingFormMounted = () => {
+    const hasUploadOrTabs = Boolean(
+      document.querySelector('#upload-image') ||
+      findTabElement(['Price, Stock & Shipping', 'Product Description', 'Additional Description'])
+    );
+    const hasSkuOrMrp = Boolean(
+      findControlByLabels(['Seller SKU ID', 'Your Selling Price', 'MRP'], ['input[name*="sku" i]', 'input[name*="mrp" i]'])
+    );
+    return hasUploadOrTabs || hasSkuOrMrp;
+  };
 
-  if (hasListingFormMounted()) {
-    runFiveTabAutomation();
-    return;
-  }
+  // AUTO-NAVIGATOR FROM "MY LISTINGS" DASHBOARD INTO ACTUAL 5-TAB LISTING FORM:
+  // Clicks: "Add New Listing" -> "Add a Single Listing" -> Search/Select Vertical -> "Select Brand" -> Type Brand -> "Check Brand" -> "Create New Listing"
+  const autoNavigateToFiveTabForm = async () => {
+    const doneSteps = {
+      clickedAddNew: false,
+      clickedSingle: false,
+      searchedVertical: false,
+      selectedVertical: false,
+      clickedSelectBrand: false,
+      checkedBrand: false,
+      clickedCreateNew: false,
+    };
 
-  logStep('Waiting for Flipkart Desktop Add Listing form to mount...');
-  const observer = new MutationObserver(() => {
-    if (hasListingFormMounted()) {
-      observer.disconnect();
-      setTimeout(() => runFiveTabAutomation(), 450);
+    const startTime = Date.now();
+    while (Date.now() - startTime < 65000) {
+      if (hasListingFormMounted()) {
+        logStep('5-Tab Listing Form Mounted! Starting Auto-Fill...');
+        await sleep(500);
+        await runFiveTabAutomation();
+        return;
+      }
+
+      // 1. Click "Create New Listing" if brand check already passed!
+      if (!doneSteps.clickedCreateNew) {
+        const createBtn = findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]');
+        if (createBtn) {
+          logStep('Nav 5/5: Clicking "Create New Listing"...');
+          if (clickClickable(createBtn)) {
+            doneSteps.clickedCreateNew = true;
+            await sleep(1400);
+            continue;
+          }
+        }
+      }
+
+      // 2. Brand Input + "Check Brand" button
+      if (!doneSteps.checkedBrand) {
+        const checkBrandBtn = findVisibleByRegex(/check\\s+brand/i, 'button, a, span, div[role="button"]');
+        if (checkBrandBtn) {
+          const brandInput = findControlByLabels(
+            ['Enter Brand', 'Brand Name', 'Brand'],
+            ['input[placeholder*="brand" i]', 'input[name*="brand" i]', 'input[type="text"]']
+          );
+          const brandToUse = (d.brand && d.brand.trim()) ? d.brand.trim() : 'Generic';
+          if (brandInput && norm(brandInput.value) !== norm(brandToUse)) {
+            logStep('Nav 4/5: Typing Brand "' + brandToUse + '" & Clicking "Check Brand"...');
+            setNativeValue(brandInput, brandToUse, true);
+            await sleep(350);
+          } else {
+            logStep('Nav 4/5: Clicking "Check Brand"...');
+          }
+          if (clickClickable(checkBrandBtn)) {
+            doneSteps.checkedBrand = true;
+            await sleep(1400);
+            continue;
+          }
+        }
+      }
+
+      // 3. "Select Brand" button (appears after picking a Vertical)
+      if (!doneSteps.clickedSelectBrand) {
+        const selectBrandBtn = findVisibleByRegex(/^\\s*select\\s+brand\\s*$/i, 'button, a, span, div[role="button"]');
+        if (selectBrandBtn) {
+          logStep('Nav 3/5: Clicking "Select Brand"...');
+          if (clickClickable(selectBrandBtn)) {
+            doneSteps.clickedSelectBrand = true;
+            await sleep(1000);
+            continue;
+          }
+        }
+      }
+
+      // 4. Vertical / Category Search Box & Matching Vertical Card
+      const pageTxt = (document.body?.innerText || '').toLowerCase();
+      const onVerticalScreen =
+        pageTxt.includes('select vertical') ||
+        pageTxt.includes('search for a vertical') ||
+        pageTxt.includes('choose vertical') ||
+        pageTxt.includes('browse vertical') ||
+        Boolean(document.querySelector('input[placeholder*="vertical" i], input[placeholder*="category" i]'));
+
+      if (onVerticalScreen && !doneSteps.selectedVertical) {
+        const searchBox =
+          document.querySelector('input[placeholder*="vertical" i]') ||
+          document.querySelector('input[placeholder*="category" i]') ||
+          document.querySelector('input[placeholder*="search" i][type="text"]') ||
+          document.querySelector('input[type="search"]');
+
+        if (searchBox && isVisible(searchBox) && !doneSteps.searchedVertical) {
+          const query = d.verticalQuery || 'Massage Oils';
+          logStep('Nav 3/5: Searching Vertical "' + query + '"...');
+          setNativeValue(searchBox, query, false);
+          searchBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          searchBox.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+          doneSteps.searchedVertical = true;
+          await sleep(1200);
+          continue;
+        }
+
+        if (doneSteps.searchedVertical) {
+          const qWords = (d.verticalQuery || '').toLowerCase().split(/\\s+/).filter((w) => w.length >= 3);
+          const cards = Array.from(document.querySelectorAll('li, [role="option"], [class*="vertical" i], [class*="category" i], [class*="result" i] div, button'));
+          const matchedCard = cards.find((c) => {
+            if (!isVisible(c) || c.children.length > 5) return false;
+            const t = norm(c.textContent);
+            if (!t || t.length < 3 || t.length > 75) return false;
+            if (/select vertical|search|add a single|bulk|back|cancel/.test(t)) return false;
+            return qWords.some((w) => t.includes(w));
+          });
+          if (matchedCard && clickClickable(matchedCard)) {
+            logStep('Nav 3/5: Selected Vertical "' + (matchedCard.textContent || '').trim().slice(0, 32) + '"...');
+            doneSteps.selectedVertical = true;
+            await sleep(1000);
+            continue;
+          }
+        }
+      }
+
+      // 5. "Add a Single Listing" option (appears right after clicking "Add New Listing")
+      if (!doneSteps.clickedSingle) {
+        const singleBtn = findVisibleByRegex(/add\\s+a?\\s*single\\s+listing/i, 'button, a, span, div, li');
+        if (singleBtn) {
+          logStep('Nav 2/5: Clicking "Add a Single Listing"...');
+          if (clickClickable(singleBtn)) {
+            doneSteps.clickedSingle = true;
+            await sleep(1200);
+            continue;
+          }
+        }
+      }
+
+      // 6. My Listings Dashboard: Blue "Add New Listing" Button
+      if (!doneSteps.clickedAddNew) {
+        const addNewBtn = findVisibleByRegex(/add\\s+new\\s+listing/i, 'button, a, span, div[role="button"]');
+        if (addNewBtn) {
+          logStep('Nav 1/5: Clicking "Add New Listing" on My Listings...');
+          if (clickClickable(addNewBtn)) {
+            doneSteps.clickedAddNew = true;
+            await sleep(1200);
+            continue;
+          }
+        }
+      }
+
+      await sleep(900);
     }
-  });
-  if (document.body) observer.observe(document.body, { childList: true, subtree: true });
-  setTimeout(() => {
-    try { observer.disconnect(); } catch (_) {}
+
+    logStep('Ready — Tap "Add New Listing" or open form to auto-fill.');
     window.__alFiveTabEngineRunning = false;
-  }, 35000);
+  };
+
+  autoNavigateToFiveTabForm();
 })();`;
 }
