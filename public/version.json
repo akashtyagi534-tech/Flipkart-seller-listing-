@@ -1,7 +1,7 @@
 {
-  "version": "7.0",
-  "buildId": "2026.12.11.70",
-  "buildTimestamp": 1796999500000,
+  "version": "7.1",
+  "buildId": "2026.12.11.71",
+  "buildTimestamp": 1797003000000,
   "channel": "Live",
-  "notes": "Unified Master v7.0: Video-Verified 5-Tab & Popup Autopilot + Gated Brand Pause Guard + Batch Chips (5-500) + Smart Price Ladder + 1-Tap Seller Defaults Profile + Auto Image-to-URL Bridge + Flipkart Official Template Mapper + 25-Row Checkpoint Auto-Resume"
+  "notes": "Fixed premature Sent to QC status (strict DOM counter & confirmation verification), fixed Invalid Image Format via HTML5 Canvas genuine JPEG re-encoding (never touches Upload Front View), and fixed Variant popup Continue + Select Vertical -> Select Brand progression"
 }

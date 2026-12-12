@@ -816,39 +816,112 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return String(ctrl.value || '').trim();
   };
 
-  // 2. SEQUENTIAL 1-BY-1 IMAGE UPLOAD INTO #upload-image (Awaits each slot before triggering next!)
-  const dataUrlToFile = (dataUrl, fileName) => {
-    if (!dataUrl || dataUrl.indexOf(',') === -1) return null;
-    const parts = dataUrl.split(',');
-    const mimeMatch = parts[0].match(/:(.*?);/);
-    const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-    const bin = atob(parts[1]);
-    const arr = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-    return new File([arr], fileName, { type: mime });
+  // 2. GENUINE HTML5 CANVAS JPEG RE-ENCODER + SEQUENTIAL 1-BY-1 UPLOAD INTO #upload-image ONLY
+  // Always re-encodes every image through <canvas>.toBlob('image/jpeg', 0.94) so Flipkart NEVER sees .webp or invalid formats!
+  const reencodeToGenuineJpegFile = (dataUrl, fileName) => new Promise((resolve) => {
+    if (!dataUrl || typeof dataUrl !== 'string') { resolve(null); return; }
+    try {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          const w = Math.max(1200, img.naturalWidth || 1200);
+          const h = Math.max(1200, img.naturalHeight || 1200);
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) { resolve(null); return; }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          const scale = Math.min(w / (img.naturalWidth || w), h / (img.naturalHeight || h));
+          const dw = Math.round((img.naturalWidth || w) * scale);
+          const dh = Math.round((img.naturalHeight || h) * scale);
+          const dx = Math.round((w - dw) / 2);
+          const dy = Math.round((h - dh) / 2);
+          ctx.drawImage(img, dx, dy, dw, dh);
+          canvas.toBlob((blob) => {
+            if (blob && blob.size > 0) {
+              resolve(new File([blob], fileName, { type: 'image/jpeg', lastModified: Date.now() }));
+            } else {
+              // Fallback synchronous canvas -> JPEG dataURL -> Uint8Array
+              try {
+                const jpgUrl = canvas.toDataURL('image/jpeg', 0.94);
+                const bin = atob(jpgUrl.split(',')[1] || '');
+                const arr = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                resolve(new File([arr], fileName, { type: 'image/jpeg', lastModified: Date.now() }));
+              } catch (_) {
+                resolve(null);
+              }
+            }
+          }, 'image/jpeg', 0.94);
+        } catch (_) {
+          resolve(null);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = dataUrl;
+    } catch (_) {
+      resolve(null);
+    }
+  });
+
+  // Read real Flipkart tab counter like "Image addition (4/5)" -> { filled: 4, total: 5 }
+  const readTabCounter = (labelRegex) => {
+    const nodes = Array.from(document.querySelectorAll('[role="tab"], [class*="tab" i], button, a, li, div, span'));
+    for (const el of nodes) {
+      if (!isVisible(el) || el.children.length > 4) continue;
+      const raw = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+      if (raw.length > 75) continue;
+      if (labelRegex.test(raw)) {
+        const m = raw.match(/\\((\\d+)\\s*\\/\\s*(\\d+)\\)/);
+        if (m) {
+          return { filled: parseInt(m[1], 10) || 0, total: parseInt(m[2], 10) || 0, text: raw };
+        }
+      }
+    }
+    return null;
+  };
+
+  const isOnSelectVerticalScreen = () => {
+    const txt = (document.body?.innerText || '').toLowerCase();
+    const hasVerticalCues =
+      txt.includes('select vertical for your product') ||
+      txt.includes('your verticals') ||
+      txt.includes('upload front view') ||
+      txt.includes('enter product name, brand, flipkart url') ||
+      txt.includes('search for a vertical');
+    const hasFiveTabForm = Boolean(
+      document.querySelector('#upload-image') ||
+      findTabElement(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Additional Description'])
+    );
+    return hasVerticalCues && !hasFiveTabForm;
   };
 
   const countUploadedThumbnails = () => {
+    const tabStat = readTabCounter(/image\\s+addition|product\\s+photos|photos|images/i);
+    if (tabStat && tabStat.total > 0) return tabStat.filled;
     const imgs = Array.from(document.querySelectorAll('img[src*="rukminim"], img[src*="flipkart"], img[src^="blob:"], [class*="thumbnail" i] img, [class*="image-preview" i] img, [class*="uploaded" i] img'));
     return imgs.filter((im) => im.offsetWidth >= 24 && im.offsetHeight >= 24).length;
   };
 
-  const waitForSingleImageUpload = (prevCount, timeoutMs = 7500) => new Promise((resolve) => {
+  const waitForSingleImageUpload = (prevCount, timeoutMs = 8500) => new Promise((resolve) => {
     const start = Date.now();
     let done = false;
-    const finish = () => {
+    const finish = (confirmed) => {
       if (done) return;
       done = true;
       try { obs.disconnect(); } catch (_) {}
-      resolve(true);
+      resolve(confirmed);
     };
     const check = () => {
       const hasSpinner = Boolean(document.querySelector('[class*="spinner" i], [class*="uploading" i], [role="progressbar"]'));
       if (countUploadedThumbnails() > prevCount && !hasSpinner) {
-        finish();
+        finish(true);
         return;
       }
-      if (Date.now() - start >= timeoutMs) finish();
+      if (Date.now() - start >= timeoutMs) finish(false);
     };
     const obs = new MutationObserver(check);
     if (document.body) obs.observe(document.body, { childList: true, subtree: true, attributes: true });
@@ -856,46 +929,65 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       if (done) { clearInterval(interval); return; }
       check();
     }, 320);
-    setTimeout(() => { clearInterval(interval); finish(); }, timeoutMs);
+    setTimeout(() => { clearInterval(interval); finish(false); }, timeoutMs);
   });
 
   const uploadImagesSequentially = async (images) => {
+    // STRICT GUARD: NEVER touch "Upload Front View" on the Select Vertical screen!
+    if (isOnSelectVerticalScreen()) return 0;
     if (!Array.isArray(images) || images.length === 0 || typeof DataTransfer === 'undefined') return 0;
+
     const names = [
-      '01_front_studio_hero_1200.jpg',
-      '02_45deg_editorial_1200.jpg',
-      '03_benefits_infographic_1200.jpg',
-      '04_lifestyle_scene_1200.jpg',
+      'product_front_1200x1200.jpg',
+      'product_editorial_1200x1200.jpg',
+      'product_infographic_1200x1200.jpg',
+      'product_lifestyle_1200x1200.jpg',
     ];
-    let uploaded = 0;
+    let verifiedUploaded = 0;
     for (let idx = 0; idx < Math.min(4, images.length); idx++) {
-      const file = dataUrlToFile(images[idx], names[idx] || ('studio_' + (idx + 1) + '.jpg'));
+      await waitIfPaused();
+      await dismissKnownFlipkartModals();
+      if (isOnSelectVerticalScreen()) break;
+
+      const file = await reencodeToGenuineJpegFile(
+        images[idx],
+        names[idx] || ('product_angle_' + (idx + 1) + '_1200x1200.jpg')
+      );
       if (!file) continue;
 
       const fileInput =
         document.querySelector('#upload-image') ||
         document.querySelector('input#upload-image[type="file"]') ||
-        document.querySelector('input[type="file"][accept*="image" i]') ||
-        document.querySelector('input[type="file"]');
+        Array.from(document.querySelectorAll('input[type="file"]')).find((fi) => {
+          const acc = (fi.getAttribute('accept') || '').toLowerCase();
+          const ctxText = ((fi.closest('section, form, div')?.textContent) || '').toLowerCase();
+          if (ctxText.includes('upload front view') || ctxText.includes('select vertical')) return false;
+          return acc.includes('image') || acc.includes('jpg') || acc.includes('jpeg') || acc.includes('png') || fi.id === 'upload-image';
+        });
 
       if (!fileInput) break;
-      logStep('Step 1/6: Uploading Image ' + (idx + 1) + '/4 (1200x1200 QC)...');
       const beforeCount = countUploadedThumbnails();
+      logStep('Tab 1/5: Uploading ' + file.name + ' (' + (idx + 1) + '/4)...');
       try {
         const dt = new DataTransfer();
         dt.items.add(file);
         fileInput.files = dt.files;
         fileInput.dispatchEvent(new Event('change', { bubbles: true }));
         fileInput.dispatchEvent(new Event('input', { bubbles: true }));
-        uploaded++;
-        await waitForSingleImageUpload(beforeCount, 7500);
+        const confirmed = await waitForSingleImageUpload(beforeCount, 8500);
+        const afterCount = countUploadedThumbnails();
+        if (confirmed || afterCount > beforeCount) {
+          verifiedUploaded = Math.max(verifiedUploaded + 1, afterCount);
+          const slotStat = readTabCounter(/image\\s+addition|product\\s+photos|photos|images/i);
+          logStep('Tab 1/5: Verified Image ' + verifiedUploaded + '/4' + (slotStat ? ' (' + slotStat.filled + '/' + slotStat.total + ')' : ''));
+        }
         await sleep(500);
       } catch (_) {}
     }
-    return uploaded;
+    return verifiedUploaded;
   };
 
-  // 3. TAB-SWITCH SAVE MODEL + (filled/total) TAB BAR STATUS READ-BACK
+  // 3. TAB-SWITCH SAVE MODEL + REAL (filled/total) TAB BAR STATUS READ-BACK
   const findTabElement = (patterns) => {
     const candidates = Array.from(
       document.querySelectorAll('[role="tab"], button, a, li, [class*="tab" i], [class*="section-header" i]')
@@ -912,11 +1004,12 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
   };
 
   const readTabBarSummary = () => {
-    const tabs = Array.from(document.querySelectorAll('[role="tab"], [class*="tab" i]'));
+    const tabs = Array.from(document.querySelectorAll('[role="tab"], [class*="tab" i], button, li'));
     const stats = [];
     for (const t of tabs) {
+      if (!isVisible(t)) continue;
       const raw = (t.textContent || '').replace(/\\s+/g, ' ').trim();
-      if (/\\(\\d+\\s*\\/\\s*\\d+\\)/.test(raw) && raw.length <= 55) {
+      if (/\\(\\d+\\s*\\/\\s*\\d+\\)/.test(raw) && raw.length <= 65) {
         stats.push(raw);
       }
     }
@@ -924,14 +1017,16 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
   };
 
   const switchTabAndConfirmSave = async (patterns, labelName) => {
+    await dismissKnownFlipkartModals();
     const tabEl = findTabElement(patterns);
     if (tabEl) {
       try {
         tabEl.scrollIntoView({ block: 'center', behavior: 'instant' });
         tabEl.click();
-        await sleep(550);
+        await sleep(600);
+        await dismissKnownFlipkartModals();
         const summary = readTabBarSummary();
-        if (summary) logStep('Saved Tab -> ' + labelName + ' | ' + summary);
+        if (summary) logStep('Tab -> ' + labelName + ' | ' + summary);
         return true;
       } catch (_) {}
     }
@@ -989,36 +1084,97 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return count;
   };
 
-  // AUTO-DISMISS VIDEO-VERIFIED FLIPKART TUTORIAL MODALS ("How to Create a Single Listing" X & "A new way to add your variants!" Continue)
+  // AUTO-DISMISS ALL VIDEO-VERIFIED FLIPKART TUTORIAL & VARIANT POPUP MODALS BEFORE ANY TAB/FORM ACTION
   const dismissKnownFlipkartModals = async () => {
     const bodyTxt = (document.body?.innerText || '').toLowerCase();
-    if (/how\s+to\s+create\s+a\s+single\s+listing/i.test(bodyTxt)) {
-      const closeBtn =
-        document.querySelector('[role="dialog"] button[aria-label*="close" i], [class*="modal" i] button[class*="close" i], [class*="modal" i] [class*="close" i]') ||
-        findVisibleByRegex(/^\\s*(✕|×|x|close)\\s*$/i, 'button, span, a, div[role="button"]');
-      if (closeBtn && clickClickable(closeBtn)) {
-        logStep('Auto-Dismissed "How to Create a Single Listing" YouTube Modal (✕)');
-        await sleep(600);
+
+    // Modal A: "A new way to add your variants!" -> immediately click blue "Continue" button
+    if (/a\\s+new\\s+way\\s+to\\s+add\\s+your\\s+variants|new\\s+way\\s+to\\s+add.*variant/i.test(bodyTxt)) {
+      const modalScopes = Array.from(document.querySelectorAll('[role="dialog"], [class*="modal" i], [class*="popup" i], [class*="overlay" i]')).filter(isVisible);
+      let contBtn = null;
+      for (const scope of modalScopes) {
+        const btns = Array.from(scope.querySelectorAll('button, a, span, div[role="button"]'));
+        contBtn = btns.find((b) => isVisible(b) && /^\\s*(continue|got\\s+it|ok,??\\s*got\\s+it|okay)\\s*$/i.test((b.textContent || '').trim()));
+        if (contBtn) break;
+      }
+      if (!contBtn) {
+        contBtn = findVisibleByRegex(/^\\s*(continue|got\\s+it|okay)\\s*$/i, 'button, a, span, div[role="button"]');
+      }
+      if (contBtn && clickClickable(contBtn)) {
+        logStep('Auto-Dismissed "A new way to add your variants!" Modal -> Continue');
+        await sleep(650);
         return true;
       }
     }
-    if (/a\s+new\s+way\s+to\s+add\s+your\s+variants|new\s+way\s+to\s+add.*variant/i.test(bodyTxt)) {
-      const contBtn = findVisibleByRegex(/^\\s*continue\\s*$/i, 'button, a, span, div[role="button"]');
-      if (contBtn && clickClickable(contBtn)) {
-        logStep('Auto-Dismissed "A new way to add your variants!" Modal -> Continue');
-        await sleep(600);
+
+    // Modal B: "How to Create a Single Listing" YouTube modal or generic tutorial modal -> click top-right X or Continue
+    if (/how\\s+to\\s+create\\s+a\\s+single\\s+listing|watch\\s+video|quick\\s+guide|tutorial/i.test(bodyTxt)) {
+      const closeBtn =
+        document.querySelector('[role="dialog"] button[aria-label*="close" i], [class*="modal" i] button[class*="close" i], [class*="modal" i] [class*="close" i], [role="dialog"] svg[class*="close" i]') ||
+        findVisibleByRegex(/^\\s*(✕|×|x|close|skip|continue|got\\s+it)\\s*$/i, 'button, span, a, div[role="button"]');
+      if (closeBtn && clickClickable(closeBtn)) {
+        logStep('Auto-Dismissed Tutorial Modal (✕ / Continue)');
+        await sleep(650);
         return true;
+      }
+    }
+
+    // Modal C: Any visible dialog with an explicit Continue / Got It / Close X button
+    const visibleDialog = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).find(isVisible);
+    if (visibleDialog) {
+      const dialogTxt = (visibleDialog.textContent || '').toLowerCase();
+      if (!/gated\\s+brand|brand\\s+approval|confirm\\s+delete/i.test(dialogTxt)) {
+        const actionBtn =
+          Array.from(visibleDialog.querySelectorAll('button, a, div[role="button"]')).find(
+            (b) => isVisible(b) && /^\\s*(continue|got\\s+it|skip|close|✕|×)\\s*$/i.test((b.textContent || '').trim())
+          ) ||
+          visibleDialog.querySelector('button[aria-label*="close" i], [class*="close" i]');
+        if (actionBtn && clickClickable(actionBtn)) {
+          logStep('Auto-Dismissed Overlay Modal -> ' + ((actionBtn.textContent || 'Close').trim().slice(0, 20)));
+          await sleep(600);
+          return true;
+        }
+      }
+    }
+
+    return false;
+  };
+
+  // Wait for real Flipkart confirmation toast/modal/navigation after clicking Send to QC
+  const waitForRealQcConfirmation = async (timeoutMs = 6500) => {
+    const startUrl = window.location.href;
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      await sleep(450);
+      const txt = (document.body?.innerText || '').toLowerCase();
+      if (
+        /sent\\s+to\\s+qc|submitted\\s+for\\s+qc|qc\\s+in\\s+progress|listing\\s+created\\s+successfully|saved\\s+successfully|catalog\\s+sent\\s+for\\s+qc/i.test(txt)
+      ) {
+        return true;
+      }
+      if (window.location.href !== startUrl && /listings-management|qc-progress|my-listings/i.test(window.location.href)) {
+        return true;
+      }
+      // If a real Flipkart validation error appears, do NOT claim Sent to QC!
+      if (/please\\s+fill\\s+all\\s+mandatory|invalid\\s+format|mandatory\\s+fields?\\s+missing|error\\s+saving/i.test(txt)) {
+        return false;
       }
     }
     return false;
   };
 
   const runFiveTabAutomation = async () => {
+    // STRICT GUARD: NEVER run 5-Tab Form Automation on Select Vertical / Dashboard screens!
+    if (isOnSelectVerticalScreen() || !hasListingFormMounted()) {
+      window.__alFiveTabEngineRunning = false;
+      return;
+    }
+
     let filledFields = 0;
     await dismissKnownFlipkartModals();
 
-    // TAB 1: Image addition (0/5) — Sequential 1-by-1 upload of 4x 1200x1200 Studio Photos
-    logStep('Tab 1/5: Image addition — Uploading 4× 1200×1200 QC Photos sequentially...');
+    // TAB 1: Image addition (0/5 -> 4/5) — Sequential 1-by-1 upload of 4 genuine Canvas JPEG files
+    logStep('Tab 1/5: Image addition — Uploading 4× 1200×1200 JPEG Studio Photos...');
     await switchTabAndConfirmSave(['Image addition', 'Product Photos', 'Photos', 'Images'], 'Image addition');
     const attachedImages = await uploadImagesSequentially(d.images);
 
@@ -1098,6 +1254,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       const targetVariants = d.variants;
       for (let vIdx = 1; vIdx < targetVariants.length; vIdx++) {
         await waitIfPaused();
+        await dismissKnownFlipkartModals();
         const addVarBtn = findVisibleByRegex(/add\\s+variant|add\\s+another\\s+variant|\\+\\s*variant/i, 'button, a, span, div[role="button"]');
         if (addVarBtn) {
           logStep('Multi-Variant Mode: Tapping "Add Variant" (' + (vIdx + 1) + '/' + targetVariants.length + ')...');
@@ -1133,7 +1290,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         if (fillRowInput(['input[name*="sla" i]'], vSpec.procurementSla)) filledFields++;
         await sleep(220);
       }
-      logStep('Multi-Variant Mode: Filled ' + Math.min(rows.length || targetVariants.length, targetVariants.length) + ' Variant Rows ✅');
+      logStep('Multi-Variant Mode: Filled ' + Math.min(rows.length || targetVariants.length, targetVariants.length) + ' Variant Rows');
     }
 
     await switchTabAndConfirmSave(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Verify Tab 2');
@@ -1170,63 +1327,87 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       await switchTabAndConfirmSave(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Price, Stock'], 'Verify Matrix');
     }
 
+    // Read ACTUAL Flipkart DOM tab header counters (e.g. Image addition (4/5) · Price, Stock (23/23) · Product Description (9/9))
     const tabSummary = readTabBarSummary();
+    const imgStat = readTabCounter(/image\\s+addition|product\\s+photos|photos|images/i);
+    const verifiedImageCount = imgStat ? imgStat.filled : attachedImages;
 
-    // FINAL ACTION: "Send to QC" (Auto-Send ON) OR "Save & Go Back" (Safe Validated Draft)
+    // FINAL ACTION: Real DOM-Verified "Send to QC" (Auto-Send ON) OR "Save & Go Back" (Safe Validated Draft)
     await waitIfPaused();
-    let sentToQc = false;
+    await dismissKnownFlipkartModals();
+    let confirmedSentToQc = false;
     const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
-    if (d.autoSendToQc) {
-      logStep('Final Step: Auto-Send to QC ON — Clicking "Send to QC"...');
-      const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && /send\\s*to\\s*qc|submit\\s*for\\s*qc/i.test(b.textContent || ''));
+    if (d.autoSendToQc && (filledFields > 0 || verifiedImageCount > 0)) {
+      const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true' && /send\\s*to\\s*qc|submit\\s*for\\s*qc/i.test(b.textContent || ''));
       if (qcBtn) {
+        logStep('Final Step: Clicking "Send to QC" & verifying Flipkart confirmation...');
         qcBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
         qcBtn.click();
-        sentToQc = true;
-        logStep('Sent to Flipkart QC ✅ (' + (tabSummary || (filledFields + ' fields')) + ')');
+        confirmedSentToQc = await waitForRealQcConfirmation(6500);
+        if (confirmedSentToQc) {
+          logStep('Sent to QC ✅ (' + (tabSummary || (filledFields + ' fields, ' + verifiedImageCount + ' imgs')) + ')');
+        } else {
+          logStep('Clicked Send to QC — Review highlighted required fields in Flipkart (' + (tabSummary || (filledFields + ' fields')) + ')');
+        }
       } else {
-        logStep('Form Filled (' + filledFields + ' fields, ' + attachedImages + ' imgs) — Ready for Send to QC');
+        logStep('Form Filled (' + filledFields + ' fields, ' + verifiedImageCount + ' imgs) — Waiting for Send to QC button to enable');
       }
     } else {
       const saveBackBtn = buttons.find((b) => isVisible(b) && !b.disabled && /save\\s*&\\s*go\\s*back|save\\s+and\\s+go\\s+back/i.test(b.textContent || ''));
       if (saveBackBtn) {
         saveBackBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
         saveBackBtn.click();
-        logStep('Saved Draft via "Save & Go Back" ✅ (' + filledFields + ' fields, ' + attachedImages + ' imgs)');
+        logStep('Saved Draft via "Save & Go Back" ✅ (' + filledFields + ' fields, ' + verifiedImageCount + ' imgs)');
       } else {
-        logStep('Safe Draft Ready (Auto-Send OFF) — ' + filledFields + ' fields, ' + attachedImages + ' imgs' + (tabSummary ? ' | ' + tabSummary : ''));
+        logStep('Safe Draft Ready (' + filledFields + ' fields, ' + verifiedImageCount + ' imgs)' + (tabSummary ? ' | ' + tabSummary : ''));
       }
     }
 
-    if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
-      window.FlipkartPortalBridge.onAutoFillProgress(filledFields, attachedImages, d.sku || '', tabSummary, repairedCells, sentToQc);
+    // Only notify completion when real DOM milestones actually occurred
+    if (filledFields > 0 || verifiedImageCount > 0) {
+      if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
+        window.FlipkartPortalBridge.onAutoFillProgress(filledFields, verifiedImageCount, d.sku || '', tabSummary, repairedCells, confirmedSentToQc);
+      }
     }
     window.__alFiveTabEngineRunning = false;
   };
 
-  // Detect ONLY when the ACTUAL 5-Tab Add Single Listing Form is mounted (NOT the My Listings dashboard!)
+  // Detect ONLY when the ACTUAL 5-Tab Add Single Listing Form is mounted (NEVER on Select Vertical or Dashboard!)
   const hasListingFormMounted = () => {
+    if (isOnSelectVerticalScreen()) return false;
     const hasUploadOrTabs = Boolean(
       document.querySelector('#upload-image') ||
-      findTabElement(['Price, Stock & Shipping', 'Product Description', 'Additional Description'])
+      findTabElement(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Product Description', 'Additional Description'])
     );
     const hasSkuOrMrp = Boolean(
-      findControlByLabels(['Seller SKU ID', 'Your Selling Price', 'MRP'], ['input[name*="sku" i]', 'input[name*="mrp" i]'])
+      findControlByLabels(['Seller SKU ID', 'Your selling price', 'MRP'], ['input[name*="sku" i]', 'input[name*="mrp" i]'])
     );
     return hasUploadOrTabs || hasSkuOrMrp;
   };
 
-  // Mode A: Attach Multi-Row Bulk Workbook (.xlsx) directly into Flipkart's "Add Listings in Bulk" file input
+  // Mode A: Attach Multi-Row Bulk Workbook (.xlsx) STRICTLY into Flipkart's real Bulk Spreadsheet input (NEVER "Upload Front View" image input!)
   const tryUploadBulkWorkbookFile = async () => {
     if (d.bulkMode !== 'bulk_sheet' || !d.bulkFileBase64 || typeof DataTransfer === 'undefined') return false;
-    const bulkInput =
-      document.querySelector('input[type="file"][accept*="xls" i]') ||
-      document.querySelector('input[type="file"][accept*="csv" i]') ||
-      document.querySelector('input[type="file"][accept*="sheet" i]') ||
-      Array.from(document.querySelectorAll('input[type="file"]')).find((fi) => fi.id !== 'upload-image');
+    // CRITICAL GUARD: NEVER inject an Excel file on "Select Vertical For Your Product" (prevents invalid JPG/PNG error & fake Sent to QC!)
+    if (isOnSelectVerticalScreen()) return false;
+
+    const pageTxt = (document.body?.innerText || '').toLowerCase();
+    const isBulkUploadSurface =
+      /upload\\s+bulk|upload\\s+catalog|upload\\s+file|upload\\s+template|upload\\s+excel|bulk\\s+listing|download\\s+template/i.test(pageTxt) &&
+      !/select\\s+vertical\\s+for\\s+your\\s+product|upload\\s+front\\s+view/i.test(pageTxt);
+    if (!isBulkUploadSurface) return false;
+
+    // ONLY select spreadsheet/CSV file inputs — explicitly reject any accept*="image" input!
+    const bulkInput = Array.from(document.querySelectorAll('input[type="file"]')).find((fi) => {
+      if (fi.id === 'upload-image') return false;
+      const acc = (fi.getAttribute('accept') || '').toLowerCase();
+      if (acc.includes('image') || acc.includes('jpg') || acc.includes('jpeg') || acc.includes('png')) return false;
+      return acc.includes('xls') || acc.includes('csv') || acc.includes('sheet') || acc.includes('spreadsheet') || acc === '' || acc === '*/*';
+    });
     if (!bulkInput) return false;
+
     try {
-      logStep('Mode A Bulk Upload: Attaching ' + d.bulkFileName + ' (' + d.batchTotal + ' rows)...');
+      logStep('Mode A Bulk: Attaching ' + d.bulkFileName + ' (' + d.batchTotal + ' rows) to Flipkart Bulk Upload...');
       const bin = atob(d.bulkFileBase64);
       const arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
@@ -1236,12 +1417,22 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       bulkInput.files = dt.files;
       bulkInput.dispatchEvent(new Event('change', { bubbles: true }));
       bulkInput.dispatchEvent(new Event('input', { bubbles: true }));
-      await sleep(1100);
-      const submitBtn = findVisibleByRegex(/upload\\s+file|upload\\s+catalog|submit\\s+bulk|upload/i, 'button, [role="button"]');
-      if (submitBtn) clickClickable(submitBtn);
-      logStep('Mode A Bulk Upload Attached ✅ (' + d.batchTotal + ' rows in 1 file)');
-      if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
-        window.FlipkartPortalBridge.onAutoFillProgress(d.batchTotal * 12, d.images.length, d.sku || '', 'Bulk File (' + d.batchTotal + ' rows)', 0, Boolean(submitBtn));
+      await sleep(1200);
+
+      // Click ONLY an explicit Bulk Upload/Submit button — NEVER "Upload Front View"!
+      const submitBtn = findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|upload\\s+catalog|submit\\s+bulk|upload\\s+sheet)\\s*$/i, 'button, [role="button"]');
+      let confirmedUpload = false;
+      if (submitBtn) {
+        clickClickable(submitBtn);
+        confirmedUpload = await waitForRealQcConfirmation(6500);
+      }
+      if (confirmedUpload) {
+        logStep('Bulk Catalog Uploaded ✅ (' + d.batchTotal + ' rows confirmed by Flipkart)');
+        if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
+          window.FlipkartPortalBridge.onAutoFillProgress(d.batchTotal, 4, d.sku || '', 'Bulk File Uploaded (' + d.batchTotal + ' rows)', 0, true);
+        }
+      } else {
+        logStep('Bulk File Attached (' + d.bulkFileName + ') — Review & confirm upload on Flipkart');
       }
       return true;
     } catch (_) {
@@ -1249,13 +1440,13 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     }
   };
 
-  // AUTO-NAVIGATOR FROM "MY LISTINGS" DASHBOARD INTO BULK UPLOAD (MODE A) OR 5-TAB FORM (MODE B / MODE C):
+  // AUTO-NAVIGATOR FROM "ALL LISTINGS" -> "SELECT VERTICAL" -> "SELECT BRAND" -> "CREATE NEW LISTING" / BULK UPLOAD:
   const autoNavigateToFiveTabForm = async () => {
     const doneSteps = {
       clickedAddNew: false,
       clickedModeChoice: false,
+      selectedVerticalCard: false,
       searchedVertical: false,
-      selectedVertical: false,
       clickedSelectBrand: false,
       checkedBrand: false,
       clickedCreateNew: false,
@@ -1263,9 +1454,12 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     };
 
     const startTime = Date.now();
-    while (Date.now() - startTime < 75000) {
+    while (Date.now() - startTime < 120000) {
       await waitIfPaused();
-      await dismissKnownFlipkartModals();
+      // ALWAYS dismiss "A new way to add your variants!" ("Continue") & Tutorial ("✕") modals FIRST!
+      if (await dismissKnownFlipkartModals()) {
+        continue;
+      }
 
       // Gated Brand Guard: pause & alert immediately if Flipkart shows Gated Brand
       const liveText = (document.body?.innerText || '').toLowerCase();
@@ -1279,7 +1473,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         await waitIfPaused();
       }
 
-      // Mode A: If bulk upload file input is already mounted, attach the multi-row .xlsx immediately!
+      // Mode A: Attach Bulk Workbook ONLY when on the real Bulk Upload surface (never on Select Vertical!)
       if (d.bulkMode === 'bulk_sheet' && !doneSteps.uploadedBulkFile) {
         const uploaded = await tryUploadBulkWorkbookFile();
         if (uploaded) {
@@ -1289,40 +1483,54 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // Mode B / Mode C: 5-Tab Form Mounted
+      // Mode B / Mode C: Real 5-Tab Form Mounted
       if (d.bulkMode !== 'bulk_sheet' && hasListingFormMounted()) {
-        logStep('5-Tab Form Mounted (' + d.batchIndex + '/' + d.batchTotal + ')! Starting Auto-Fill...');
+        logStep('5-Tab Listing Form Mounted (' + d.batchIndex + '/' + d.batchTotal + ') — Starting Auto-Fill...');
         await sleep(500);
         await runFiveTabAutomation();
         return;
       }
 
-      // 1. Click "Create New Listing" if green "You can start selling under this brand" passed!
+      // 1. After Brand Verified ("You can start selling under this brand"):
+      //    Click "Create New Listing" (Single/Variant) OR "Upload Bulk File" / "Download Template" (Bulk)
       if (!doneSteps.clickedCreateNew) {
-        const createBtn = findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]');
-        if (createBtn) {
-          logStep('Nav 5/5: Brand Verified — Clicking "Create New Listing"...');
-          if (clickClickable(createBtn)) {
-            doneSteps.clickedCreateNew = true;
-            await sleep(1400);
-            continue;
+        if (d.bulkMode === 'bulk_sheet') {
+          const bulkProceedBtn = findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|create\\s+new\\s+listing|download\\s+template)\\s*$/i, 'button, a, span, div[role="button"]');
+          if (bulkProceedBtn && !bulkProceedBtn.disabled) {
+            logStep('Nav 5/5 (Bulk): Clicking "' + (bulkProceedBtn.textContent || '').trim() + '"...');
+            if (clickClickable(bulkProceedBtn)) {
+              doneSteps.clickedCreateNew = true;
+              await sleep(1300);
+              continue;
+            }
+          }
+        } else {
+          const createBtn = findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]');
+          if (createBtn && !createBtn.disabled) {
+            logStep('Nav 5/5: Brand Verified — Clicking "Create New Listing"...');
+            if (clickClickable(createBtn)) {
+              doneSteps.clickedCreateNew = true;
+              await sleep(1400);
+              continue;
+            }
           }
         }
       }
 
       // 2. "Enter Brand Name" Input + "Check Brand" button
       if (!doneSteps.checkedBrand) {
-        const checkBrandBtn = findVisibleByRegex(/check\\s+brand/i, 'button, a, span, div[role="button"]');
+        const checkBrandBtn = findVisibleByRegex(/^\\s*check\\s+brand\\s*$/i, 'button, a, span, div[role="button"]')
+          || findVisibleByRegex(/check\\s+brand/i, 'button, a, span, div[role="button"]');
         if (checkBrandBtn) {
           const brandInput = findControlByLabels(
             ['Enter Brand Name', 'Enter Brand', 'Brand Name', 'Brand'],
-            ['input[placeholder*="brand" i]', 'input[name*="brand" i]', 'input[type="text"]']
+            ['input[placeholder*="Enter Brand" i]', 'input[placeholder*="brand" i]', 'input[name*="brand" i]', 'input[type="text"]']
           );
           const brandToUse = (d.brand && d.brand.trim()) ? d.brand.trim() : 'Generic';
           if (brandInput && norm(brandInput.value) !== norm(brandToUse)) {
-            logStep('Nav 4/5: Typing Brand "' + brandToUse + '" & Clicking "Check Brand"...');
+            logStep('Nav 4/5: Entering Brand "' + brandToUse + '" & Clicking "Check Brand"...');
             setNativeValue(brandInput, brandToUse, true);
-            await sleep(350);
+            await sleep(400);
           } else {
             logStep('Nav 4/5: Clicking "Check Brand"...');
           }
@@ -1334,60 +1542,102 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 3. Blue "Select Brand" button (appears after picking a Vertical)
+      // 3. Bottom-Right Blue "Select Brand" button (wait until enabled after Vertical card is clicked!)
       if (!doneSteps.clickedSelectBrand) {
         const selectBrandBtn = findVisibleByRegex(/^\\s*select\\s+brand\\s*$/i, 'button, a, span, div[role="button"]');
-        if (selectBrandBtn) {
-          logStep('Nav 3/5: Clicking "Select Brand"...');
-          if (clickClickable(selectBrandBtn)) {
-            doneSteps.clickedSelectBrand = true;
-            await sleep(1000);
-            continue;
+        if (selectBrandBtn && !selectBrandBtn.disabled && selectBrandBtn.getAttribute('aria-disabled') !== 'true') {
+          const style = window.getComputedStyle(selectBrandBtn);
+          const looksEnabled = parseFloat(style.opacity || '1') > 0.65 && style.pointerEvents !== 'none';
+          if (looksEnabled) {
+            logStep('Nav 3/5: Vertical Selected — Clicking Blue "Select Brand"...');
+            if (clickClickable(selectBrandBtn)) {
+              doneSteps.clickedSelectBrand = true;
+              await sleep(1000);
+              continue;
+            }
           }
         }
       }
 
-      // 4. Vertical / Category Search Box & Matching Vertical Card
-      const pageTxt = (document.body?.innerText || '').toLowerCase();
-      const onVerticalScreen =
-        pageTxt.includes('select vertical') ||
-        pageTxt.includes('search for a vertical') ||
-        pageTxt.includes('choose vertical') ||
-        pageTxt.includes('browse vertical') ||
-        Boolean(document.querySelector('input[placeholder*="vertical" i], input[placeholder*="category" i]'));
+      // 4. "Select Vertical For Your Product" Screen:
+      //    Priority 1: Click matching vertical card under "Your Verticals" (e.g. Toners, Lubricants, Ayurvedic)
+      //    Priority 2: Type into right-hand search input ("Enter Product Name, Brand, Flipkart URL here")
+      //    NEVER touch "Upload Front View"!
+      if (isOnSelectVerticalScreen() && !doneSteps.selectedVerticalCard) {
+        const queryTokens = (
+          (d.verticalQuery || '') + ' ' + (d.category || '') + ' ' + (d.title || '')
+        ).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !/^(the|and|for|with|pack|general|marketplace|catalog)$/.test(w));
 
-      if (onVerticalScreen && !doneSteps.selectedVertical) {
-        const searchBox =
-          document.querySelector('input[placeholder*="vertical" i]') ||
-          document.querySelector('input[placeholder*="category" i]') ||
-          document.querySelector('input[placeholder*="search" i][type="text"]') ||
-          document.querySelector('input[type="search"]');
+        // Priority 1: Scan clickable vertical cards under "Your Verticals" / category list
+        const allCards = Array.from(document.querySelectorAll('div, li, button, a, span')).filter((el) => {
+          if (!isVisible(el) || el.children.length > 5) return false;
+          const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
+          if (t.length < 3 || t.length > 65) return false;
+          const tl = t.toLowerCase();
+          if (/select\\s+vertical|your\\s+verticals|upload\\s+front\\s+view|enter\\s+product\\s+name|select\\s+brand|search|add\\s+listing|add\\s+single|add\\s+bulk|how\\s+to|back|cancel|next|continue|home|all\\s+listings/.test(tl)) {
+            return false;
+          }
+          const rect = el.getBoundingClientRect();
+          return rect.top > 110 && rect.width >= 55 && rect.height >= 24 && rect.height <= 160;
+        });
 
-        if (searchBox && isVisible(searchBox) && !doneSteps.searchedVertical) {
-          const query = d.verticalQuery || 'Massage Oils';
-          logStep('Nav 3/5: Searching Vertical "' + query + '"...');
-          setNativeValue(searchBox, query, false);
-          searchBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-          searchBox.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
-          doneSteps.searchedVertical = true;
-          await sleep(1200);
-          continue;
+        let bestCard = null;
+        let bestScore = 0;
+        for (const card of allCards) {
+          const tl = (card.textContent || '').toLowerCase();
+          let score = 0;
+          for (const tok of queryTokens) {
+            if (tl === tok) score += 10;
+            else if (tl.includes(tok) || tok.includes(tl.trim())) score += 4;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestCard = card;
+          }
         }
 
-        if (doneSteps.searchedVertical) {
-          const qWords = (d.verticalQuery || '').toLowerCase().split(/\\s+/).filter((w) => w.length >= 3);
-          const cards = Array.from(document.querySelectorAll('li, [role="option"], [class*="vertical" i], [class*="category" i], [class*="result" i] div, button'));
-          const matchedCard = cards.find((c) => {
-            if (!isVisible(c) || c.children.length > 5) return false;
-            const t = norm(c.textContent);
-            if (!t || t.length < 3 || t.length > 75) return false;
-            if (/select vertical|search|add a?\\s*single|bulk|back|cancel/.test(t)) return false;
-            return qWords.some((w) => t.includes(w));
+        if (bestCard && bestScore >= 4) {
+          logStep('Nav 3/5: Clicking Matching Vertical "' + (bestCard.textContent || '').trim().slice(0, 32) + '"...');
+          if (clickClickable(bestCard)) {
+            doneSteps.selectedVerticalCard = true;
+            // Wait 800ms for bottom-right blue "Select Brand" button to enable!
+            await sleep(800);
+            continue;
+          }
+        }
+
+        // Priority 2: Type into right-hand search box ("Enter Product Name, Brand, Flipkart URL here")
+        if (!doneSteps.searchedVertical) {
+          const searchBox =
+            document.querySelector('input[placeholder*="Enter Product Name" i]') ||
+            document.querySelector('input[placeholder*="Flipkart URL" i]') ||
+            document.querySelector('input[placeholder*="vertical" i]') ||
+            document.querySelector('input[placeholder*="category" i]') ||
+            document.querySelector('input[placeholder*="search" i][type="text"]') ||
+            document.querySelector('input[type="search"]');
+
+          if (searchBox && isVisible(searchBox)) {
+            const query = (d.verticalQuery || d.title || 'Ayurvedic').trim().slice(0, 40);
+            logStep('Nav 3/5: Searching Vertical "' + query + '" in right-hand search bar...');
+            setNativeValue(searchBox, query, false);
+            searchBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+            searchBox.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+            doneSteps.searchedVertical = true;
+            await sleep(1100);
+            continue;
+          }
+        }
+
+        // Fallback if searched or "Your Verticals" has a clear first selectable vertical card
+        if (doneSteps.searchedVertical || liveText.includes('your verticals')) {
+          const fallbackCard = allCards.find((c) => {
+            const r = c.getBoundingClientRect();
+            return r.width >= 70 && r.height >= 28 && !/upload|image|jpg|png|invalid|format|error/i.test(c.textContent || '');
           });
-          if (matchedCard && clickClickable(matchedCard)) {
-            logStep('Nav 3/5: Selected Vertical "' + (matchedCard.textContent || '').trim().slice(0, 32) + '"...');
-            doneSteps.selectedVertical = true;
-            await sleep(1000);
+          if (fallbackCard && clickClickable(fallbackCard)) {
+            logStep('Nav 3/5: Selecting Vertical Card "' + (fallbackCard.textContent || '').trim().slice(0, 32) + '"...');
+            doneSteps.selectedVerticalCard = true;
+            await sleep(800);
             continue;
           }
         }
@@ -1435,7 +1685,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       await sleep(850);
     }
 
-    logStep('Ready — Tap "Add Listing" or open form to auto-fill.');
+    logStep('Autopilot waiting on Flipkart screen — tap Back & Save or continue manually.');
     window.__alFiveTabEngineRunning = false;
   };
 

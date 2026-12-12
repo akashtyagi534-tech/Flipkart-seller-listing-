@@ -261,94 +261,12 @@ public class FlipkartPortalPlugin extends Plugin {
         view.evaluateJavascript(detectJs, null);
     }
 
-    // Real Flipkart 5-Tab Form Automation Injector (executes full JS 5-Tab engine when provided, with observer fallback)
+    // Real Flipkart 5-Tab Form Automation Injector (executes full DOM-verified JS 5-Tab engine ONLY — never touches Upload Front View!)
     private void injectAutoFillPayloadWithObserver(WebView view, String payloadJson) {
         if (view == null) return;
         if (pendingAutoFillScript != null && !pendingAutoFillScript.isEmpty()) {
             view.evaluateJavascript(pendingAutoFillScript, null);
-            return;
         }
-        if (payloadJson == null || payloadJson.isEmpty()) return;
-        String encoded = Base64.encodeToString(payloadJson.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
-        String js =
-                "(function(){" +
-                "if(window.__alAutoFillObserverActive){ return; }" +
-                "window.__alAutoFillObserverActive = true;" +
-                "try{" +
-                "  var raw = atob('" + encoded + "');" +
-                "  var bytes = new Uint8Array(raw.length);" +
-                "  for(var i=0;i<raw.length;i++){ bytes[i] = raw.charCodeAt(i); }" +
-                "  var d = JSON.parse(new TextDecoder('utf-8').decode(bytes));" +
-                "  var setVal = function(selectors, val){" +
-                "    if(val === undefined || val === null || val === '') return false;" +
-                "    for(var s=0;s<selectors.length;s++){" +
-                "      var el = document.querySelector(selectors[s]);" +
-                "      if(el && !el.disabled && el.offsetParent !== null){" +
-                "        var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;" +
-                "        var desc = Object.getOwnPropertyDescriptor(proto, 'value');" +
-                "        if(desc && desc.set){ desc.set.call(el, String(val)); } else { el.value = String(val); }" +
-                "        el.dispatchEvent(new Event('input', { bubbles: true }));" +
-                "        el.dispatchEvent(new Event('change', { bubbles: true }));" +
-                "        el.dispatchEvent(new Event('blur', { bubbles: true }));" +
-                "        return true;" +
-                "      }" +
-                "    }" +
-                "    return false;" +
-                "  };" +
-                "  var tryInject = function(){" +
-                "    var filled = 0;" +
-                "    if(setVal(['input[name*=\"sku\" i]','input[placeholder*=\"SKU\" i]','input[id*=\"sku\" i]'], d.sku)) filled++;" +
-                "    if(setVal(['input[name*=\"title\" i]','input[placeholder*=\"Title\" i]','input[placeholder*=\"Product Name\" i]'], d.title)) filled++;" +
-                "    if(setVal(['input[name*=\"brand\" i]','input[placeholder*=\"Brand\" i]'], d.brand)) filled++;" +
-                "    if(setVal(['input[name*=\"mrp\" i]','input[placeholder*=\"MRP\" i]'], d.mrp)) filled++;" +
-                "    if(setVal(['input[name*=\"selling\" i]','input[name*=\"price\" i]','input[placeholder*=\"Selling Price\" i]'], d.sellingPrice)) filled++;" +
-                "    if(setVal(['input[name*=\"stock\" i]','input[name*=\"inventory\" i]','input[placeholder*=\"Stock\" i]'], d.stock)) filled++;" +
-                "    if(setVal(['input[name*=\"hsn\" i]','input[placeholder*=\"HSN\" i]'], d.hsn)) filled++;" +
-                "    if(setVal(['input[name*=\"gst\" i]','input[name*=\"tax\" i]'], d.gst)) filled++;" +
-                "    if(setVal(['input[name*=\"weight\" i]'], d.weight)) filled++;" +
-                "    if(setVal(['textarea[name*=\"desc\" i]','textarea[placeholder*=\"Description\" i]'], d.description)) filled++;" +
-                "    if(setVal(['input[name*=\"keyword\" i]','textarea[name*=\"keyword\" i]'], d.keywords)) filled++;" +
-                "    var imgCount = 0;" +
-                "    var fileInputs = document.querySelectorAll('input[type=\"file\"]');" +
-                "    if(Array.isArray(d.images) && d.images.length > 0 && fileInputs.length > 0 && typeof DataTransfer !== 'undefined'){" +
-                "      var dt = new DataTransfer();" +
-                "      for(var k=0;k<d.images.length;k++){" +
-                "        var dataUrl = d.images[k];" +
-                "        if(!dataUrl || dataUrl.indexOf(',') === -1) continue;" +
-                "        var parts = dataUrl.split(',');" +
-                "        var mimeMatch = parts[0].match(/:(.*?);/);" +
-                "        var mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';" +
-                "        var bin = atob(parts[1]);" +
-                "        var arr = new Uint8Array(bin.length);" +
-                "        for(var b=0;b<bin.length;b++){ arr[b] = bin.charCodeAt(b); }" +
-                "        dt.items.add(new File([arr], 'flipkart-studio-' + (k+1) + '.jpg', { type: mime }));" +
-                "        imgCount++;" +
-                "      }" +
-                "      fileInputs.forEach(function(fi){" +
-                "        try{" +
-                "          fi.files = dt.files;" +
-                "          fi.dispatchEvent(new Event('change', { bubbles: true }));" +
-                "          fi.dispatchEvent(new Event('input', { bubbles: true }));" +
-                "        }catch(fe){}" +
-                "      });" +
-                "    }" +
-                "    if(filled > 0 || imgCount > 0){" +
-                "      if(window.FlipkartPortalBridge){ window.FlipkartPortalBridge.onAutoFillProgress(filled, imgCount, d.sku || ''); }" +
-                "      return true;" +
-                "    }" +
-                "    return false;" +
-                "  };" +
-                "  if(tryInject()){ window.__alAutoFillObserverActive = false; return; }" +
-                "  var obs = new MutationObserver(function(){" +
-                "    if(tryInject()){ obs.disconnect(); window.__alAutoFillObserverActive = false; }" +
-                "  });" +
-                "  if(document.body){ obs.observe(document.body, { childList: true, subtree: true }); }" +
-                "  setTimeout(function(){ try{ obs.disconnect(); }catch(e){} window.__alAutoFillObserverActive = false; }, 30000);" +
-                "}catch(e){" +
-                "  window.__alAutoFillObserverActive = false;" +
-                "}" +
-                "})();";
-        view.evaluateJavascript(js, null);
     }
 
     private class PortalJsBridge {
@@ -399,12 +317,13 @@ public class FlipkartPortalPlugin extends Plugin {
         @JavascriptInterface
         public void onAutoFillProgress(int filledFields, int attachedImages, String sku, String tabSummary, int repairedCells, boolean sentToQc) {
             mainHandler.post(() -> {
-                String summaryMsg = (sentToQc ? "Sent to QC ✅ · " : "Validated Draft ✅ · ")
+                boolean realQcConfirmed = sentToQc && (filledFields > 0 || attachedImages > 0);
+                String summaryMsg = (realQcConfirmed ? "Sent to QC ✅ · " : "Form Filled · ")
                         + filledFields + " fields, " + attachedImages + " imgs"
                         + (repairedCells > 0 ? (" · Repaired " + repairedCells + " cells") : "");
                 if (statusLabel != null) {
                     statusLabel.setText(summaryMsg);
-                    statusLabel.setTextColor(Color.parseColor("#6EE7B7"));
+                    statusLabel.setTextColor(Color.parseColor(realQcConfirmed ? "#6EE7B7" : "#93C5FD"));
                 }
                 if (autoFillPill != null) {
                     autoFillPill.setVisibility(View.VISIBLE);
@@ -416,7 +335,7 @@ public class FlipkartPortalPlugin extends Plugin {
                 evt.put("sku", sku);
                 evt.put("tabSummary", tabSummary != null ? tabSummary : "");
                 evt.put("repairedCells", repairedCells);
-                evt.put("sentToQc", sentToQc);
+                evt.put("sentToQc", realQcConfirmed);
                 notifyListeners("autoFillProgress", evt);
             });
         }

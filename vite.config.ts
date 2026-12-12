@@ -36,8 +36,8 @@ export default defineConfig(() => {
               versionFile,
               JSON.stringify(
                 {
-                  version: existing.version || '7.0',
-                  buildId: `7.0.${now}`,
+                  version: existing.version || '7.1',
+                  buildId: `7.1.${now}`,
                   buildTimestamp: now,
                   channel: 'Live',
                   notes: existing.notes || 'Auto-Lister Pro AI Studio OTA Live Build',

@@ -76,8 +76,8 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const APP_VERSION = '7.0';
-const APP_BUILD_ID = '2026.12.11.70';
+const APP_VERSION = '7.1';
+const APP_BUILD_ID = '2026.12.11.71';
 
 type QcStatus = 'in_preview' | 'passed' | 'failed';
 type RejectionCategory = 'image_badge' | 'duplicate' | 'restricted_keywords' | 'attribute_hsn';
@@ -5113,14 +5113,28 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         showToast(msg, 'warning');
       },
       onAutoFillProgress: (evt) => {
-        const prefix = evt.sentToQc ? 'Sent to Flipkart QC ✅' : 'Validated Draft Ready ✅';
+        const hasRealDomProgress = (evt.filledFields || 0) > 0 || (evt.attachedImages || 0) > 0;
+        if (!hasRealDomProgress) return;
+
+        const isConfirmedQc = Boolean(evt.sentToQc);
+        const prefix = isConfirmedQc
+          ? 'Sent to QC ✅'
+          : autoSendToQc
+          ? 'Form Filled — Awaiting Flipkart QC Confirmation'
+          : 'Validated Draft Ready ✅';
         const repairNote = evt.repairedCells ? ` · Repaired ${evt.repairedCells} matrix cell(s)` : '';
         const tabNote = evt.tabSummary ? ` · ${evt.tabSummary}` : '';
         const msg = `${prefix} (${evt.filledFields} fields, ${evt.attachedImages} imgs${repairNote}${tabNote})`;
         setPortalAutoFillProgressText(msg);
         setPortalWebViewStatus(msg);
         setScreenAutopilotStepText(msg);
-        showToast(`⚡ ${msg}`, 'success');
+        showToast(isConfirmedQc ? `⚡ ${msg}` : `ℹ️ ${msg}`, isConfirmedQc ? 'success' : 'info');
+
+        // Only advance or conclude Autopilot when QC is genuinely confirmed (or when Safe Draft mode is intentionally active)
+        const milestoneCompleted = isConfirmedQc || !autoSendToQc;
+        if (!milestoneCompleted) {
+          return;
+        }
 
         // Mode C Continuous Auto-Queue: automatically advance to next listing (1/N -> 2/N -> ... -> N/N)
         if (
@@ -5172,7 +5186,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         window.clearTimeout(autoReturnTimerRef.current);
       }
     };
-  }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount, bulkListingMode]);
+  }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount, bulkListingMode, autoSendToQc]);
 
   // Continuous 1.8s Read -> Decide -> Act -> Verify Gemini AI Screen-Reader Autopilot Loop
   useEffect(() => {
