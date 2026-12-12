@@ -1171,6 +1171,10 @@ export default function App() {
   });
   const [hostingImagesBusy, setHostingImagesBusy] = useState<boolean>(false);
   const [hostingImagesStatus, setHostingImagesStatus] = useState<string>('');
+  const [imgbbApiKey, setImgbbApiKey] = useState<string>(() => localStorage.getItem('al_imgbb_key') || '');
+  const [cloudinaryCloudName, setCloudinaryCloudName] = useState<string>(() => localStorage.getItem('al_cloudinary_cloud') || '');
+  const [cloudinaryUploadPreset, setCloudinaryUploadPreset] = useState<string>(() => localStorage.getItem('al_cloudinary_preset') || '');
+  const [showHostingConfig, setShowHostingConfig] = useState<boolean>(false);
   const [templateMapperBusy, setTemplateMapperBusy] = useState<boolean>(false);
   const [templateMapperResult, setTemplateMapperResult] = useState<string>('');
   const [bulkCheckpoint, setBulkCheckpoint] = useState<{
@@ -5188,95 +5192,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     };
   }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount, bulkListingMode, autoSendToQc]);
 
-  // Continuous 1.8s Read -> Decide -> Act -> Verify Gemini AI Screen-Reader Autopilot Loop
-  useEffect(() => {
-    if (!screenAutopilotActive) return;
-    let cancelled = false;
-    let busy = false;
-
-    const tick = async () => {
-      if (cancelled || busy || screenAutopilotPausedRef.current || !screenAutopilotActiveRef.current) return;
-      busy = true;
-      try {
-        const snapshot = await captureNativeScreenNodes();
-        if (snapshot.source === 'none' || !snapshot.nodesJson || snapshot.nodesJson === '[]') {
-          busy = false;
-          return;
-        }
-        let nodes: ScreenNodeSnapshot[] = [];
-        try {
-          nodes = JSON.parse(snapshot.nodesJson);
-        } catch {
-          nodes = [];
-        }
-        if (nodes.length === 0) {
-          busy = false;
-          return;
-        }
-
-        const activeQueue = autoQueueItemsRef.current;
-        const idx = Math.min(autoQueueIndexRef.current, Math.max(0, activeQueue.length - 1));
-        const activeItem = activeQueue[idx] || generatedList[0];
-        const cleanBrand = brandName.trim() || 'Generic';
-        const verticalQuery = (activeItem?.categoryName && !/^general/i.test(activeItem.categoryName))
-          ? activeItem.categoryName
-          : (productName || 'Massage Oils');
-
-        const decision = await decideNextAutopilotAction(
-          nodes,
-          {
-            goal: autopilotGoalRef.current,
-            mode: bulkListingMode,
-            brand: cleanBrand,
-            verticalQuery,
-            sku: activeItem?.sku || 'SKU-001',
-            title: activeItem?.title || productName || 'Product',
-            mrp: activeItem?.mrp || mrpPrice || '499',
-            sellingPrice: activeItem?.price || sellingPrice || '299',
-            stock: activeItem?.stockQty || stockQty || '50',
-            autoSendToQc,
-            currentUrl: snapshot.currentUrl,
-            batchIndex: idx + 1,
-            batchTotal: Math.max(1, activeQueue.length),
-          },
-          parseKeys(geminiKeys)
-        );
-
-        if (decision.action === 'PAUSE_ALERT') {
-          setScreenAutopilotPaused(true);
-          screenAutopilotPausedRef.current = true;
-          setScreenAutopilotStepText(decision.reason);
-          setPortalWebViewStatus(decision.reason);
-          await setNativeAutopilotPaused(true);
-          showToast(decision.reason, 'warning');
-        } else if (decision.action !== 'WAIT' && decision.action !== 'DONE') {
-          const badge = decision.source === 'gemini-vision' ? 'Gemini AI Vision' : '0ms Rule';
-          setScreenAutopilotStepText(`[${badge}] ${decision.reason}`);
-          if (decision.nextGoal) {
-            setScreenAutopilotGoal(decision.nextGoal);
-          }
-          await dispatchNativeAutopilotAction({
-            action: decision.action,
-            targetText: decision.targetText,
-            inputValue: decision.inputValue,
-            cx: decision.boundsCenter?.[0] ?? 0,
-            cy: decision.boundsCenter?.[1] ?? 0,
-            pressEnter: Boolean(decision.pressEnter),
-          });
-        }
-      } catch {
-        // Keep loop resilient across transitions
-      } finally {
-        busy = false;
-      }
-    };
-
-    const intervalId = window.setInterval(tick, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(intervalId);
-    };
-  }, [screenAutopilotActive, bulkListingMode, brandName, productName, mrpPrice, sellingPrice, stockQty, autoSendToQc, geminiKeys, generatedList]);
+  // Auto-clicker loop removed: replaced by Direct SheetJS Bulk Excel (.xlsx) Generator & Clean Seller Hub WebView
 
   useEffect(() => {
     const unsubBack = subscribeAndroidHardwareBackButton(() => {
@@ -5300,13 +5216,18 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     return () => unsubBack();
   }, [portalLoginModalOpen, portalAutoFillListing, previewListing, activeTab]);
 
-  // Mode A: Force Embedded In-App Modal WebView Login (NEVER Opens External Chrome Browser)
+  // Open Clean Desktop Chrome Flipkart Seller Hub WebView (No Blocking Overlays / No Auto-Clicker)
   const handleLaunchFlipkartPortalLogin = async (customUrl?: string) => {
-    const portalUrl = customUrl || SELLER_PORTAL_URLS[platform] || 'https://seller.flipkart.com/';
+    const portalUrl =
+      customUrl ||
+      (platform === 'Flipkart'
+        ? 'https://seller.flipkart.com/index.html#dashboard/listings-management'
+        : SELLER_PORTAL_URLS[platform] || 'https://seller.flipkart.com/');
     setPortalWebViewUrl(portalUrl);
     setPortalWebViewMode('login');
-    setPortalWebViewStatus(`Log in to ${platform}, then tap Back to App`);
+    setPortalWebViewStatus(`${platform} Seller Hub`);
     setPortalAutoFillProgressText('');
+    setScreenAutopilotActive(false);
     setPortalWebViewReloadKey((k) => k + 1);
 
     if (isNativeAndroidCapacitor()) {
@@ -5320,7 +5241,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         return;
       }
     }
-    // Web / PWA fallback: open our full-screen embedded modal WebView directly inside the app
+    // Web / PWA fallback: clean full-screen Desktop WebView modal
     setPortalLoginModalOpen(true);
   };
 
@@ -5508,64 +5429,174 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     }));
   };
 
-  // Auto Image-to-URL Hosting Bridge: uploads the 4 cached 1200x1200 Master Studio Images ONCE
+  // 1. Upload 4 Studio Photos (1200x1200 JPEG) to Free Hosting & Copy Direct HTTPS Links
   const handleHostFourMasterImages = async () => {
-    if (!baseImage) {
-      showToast('Upload a product photo first to host 4 Studio Images!', 'warning');
+    const hasAiPhotos = aiStudioImagesRef.current.filter(Boolean).length > 0 || studioGalleryPreviews.some(Boolean);
+    if (!baseImage && !hasAiPhotos) {
+      showToast('Upload or generate your 4 product photos first!', 'warning');
       return;
     }
     setHostingImagesBusy(true);
-    setHostingImagesStatus('Preparing 4× 1200×1200 Master Studio Images...');
+    setHostingImagesStatus('Converting & uploading 4× 1200×1200 JPEG Studio Photos...');
     try {
-      const imgs = masterImagePoolRef.current?.fullImages?.length
-        ? masterImagePoolRef.current.fullImages
-        : aiStudioImagesRef.current.filter(Boolean).length >= 4
-        ? aiStudioImagesRef.current.slice(0, 4)
-        : studioGalleryPreviews.slice(0, 4);
+      let imgs: string[] = [];
+      if (masterImagePoolRef.current?.fullImages?.length) {
+        imgs = masterImagePoolRef.current.fullImages.slice(0, 4);
+      } else if (aiStudioImagesRef.current.filter(Boolean).length >= 4) {
+        imgs = aiStudioImagesRef.current.slice(0, 4);
+      } else if (studioGalleryPreviews.filter(Boolean).length >= 4) {
+        imgs = studioGalleryPreviews.slice(0, 4);
+      } else if (baseImage) {
+        const decodedImg = await getActiveStudioImage(baseImage);
+        imgs = Array.from({ length: 4 }, (_, aIdx) =>
+          aiStudioImagesRef.current[aIdx] ||
+          renderAngleFromCachedImg(decodedImg, baseImage, aIdx, 1, {
+            pureWhiteMainImage: true,
+            aspectRatio: imageAspectRatio,
+            size: 1200,
+            quality: 0.92,
+            angleSeed: angleSeeds[aIdx] || 0,
+          })
+        );
+      }
 
-      const safeImgs = await enforceMin1200OnGallery(imgs);
+      const safeImgs = await enforceMin1200OnGallery(imgs.slice(0, 4));
       const skuBase = (skuPrefix || brandName || productName || 'FK_STUDIO').slice(0, 18);
-      const res = await uploadFourMasterImagesToUrls(safeImgs.images, skuBase, (_idx, txt) => {
-        setHostingImagesStatus(txt);
-      });
+      const res = await uploadFourMasterImagesToUrls(
+        safeImgs.images,
+        skuBase,
+        (_idx, txt) => setHostingImagesStatus(txt),
+        {
+          imgbbApiKey,
+          cloudinaryCloudName,
+          cloudinaryUploadPreset,
+        }
+      );
+
       if (res.urls.length > 0) {
         persistHostedImageUrls(res.urls);
       }
-      if (res.uploadedCount > 0) {
-        setHostingImagesStatus(`✅ ${res.uploadedCount}/4 Direct HTTPS URLs Ready (${res.provider}) — Auto-attached to all Bulk rows!`);
-        showToast(`✅ Hosted ${res.uploadedCount}/4 Master Studio Photos via ${res.provider}!`, 'success');
+
+      const validLinks = res.urls.filter((u) => /^https?:\/\//i.test(u));
+      if (validLinks.length > 0) {
+        try {
+          await navigator.clipboard?.writeText(validLinks.join('\n'));
+        } catch {
+          // Clipboard permission may vary in some iframes
+        }
+        setHostingImagesStatus(
+          `✅ ${validLinks.length}/4 Direct HTTPS Links Ready (${res.provider}) & Copied to Clipboard!`
+        );
+        showToast(
+          `✅ Uploaded ${validLinks.length}/4 Photos (${res.provider}) & copied all links! Ready for Bulk .xlsx.`,
+          'success'
+        );
       } else {
-        setHostingImagesStatus(res.warning || 'Network blocked direct upload — paste direct HTTPS URLs manually below.');
-        showToast(res.warning || 'Could not auto-host in this browser; paste HTTPS links below.', 'warning');
+        setHostingImagesStatus(
+          res.warning || 'Free hosts blocked browser CORS — add a free ImgBB API key or paste links below.'
+        );
+        showToast(
+          res.warning || 'Network blocked upload; add a free ImgBB key or paste 4 HTTPS links below.',
+          'warning'
+        );
       }
     } catch {
-      setHostingImagesStatus('Hosting failed — you can still paste 4 direct HTTPS URLs below.');
-      showToast('Image host unreachable; paste direct HTTPS URLs below.', 'warning');
+      setHostingImagesStatus('Upload failed — add a free ImgBB key or paste 4 direct HTTPS links below.');
+      showToast('Image upload failed; paste direct HTTPS links or add a free ImgBB key.', 'warning');
     } finally {
       setHostingImagesBusy(false);
     }
   };
 
-  // Flipkart Official Bulk Template Header Mapper (.xlsx / .csv)
+  // Ensure all N (5 to 500) unique Flipkart bulk rows exist cleanly (uses generatedList or instantly synthesizes N unique rows!)
+  const ensureBulkRowsForExport = (): FlipkartBulkRowInput[] => {
+    if (generatedList.length > 0) {
+      return buildBulkWorkbookRows([...generatedList].reverse());
+    }
+    const count = Math.min(500, Math.max(1, totalCount || 5));
+    const plan = buildSmartVariationPlan(count);
+    const cleanBrand = brandName.trim() || 'Generic';
+    const validHostedUrls = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u));
+    const baseHighlights = highlights
+      .split(',')
+      .map((h) => h.trim())
+      .filter(Boolean);
+    const baseKw = [
+      productName,
+      materialType,
+      colorVariant,
+      ...boostedKeywords.split(',').map((k) => k.trim()),
+      ...baseHighlights,
+    ]
+      .filter(Boolean)
+      .join(', ');
+
+    return plan.map((p, idx) => {
+      const rowNum = idx + 1;
+      const sku = buildPackingLabelSku(rowNum, cleanBrand, productName, unitMeasure, p.packCount, skuPrefix);
+      const distinctTitle = buildBrandLockedShuffledTitle(rowNum, cleanBrand, productName, unitMeasure, p.packCount)
+        .slice(0, 98);
+      const titleToUse = distinctTitle.length >= 12 ? distinctTitle : p.titleHint.slice(0, 98);
+      const packSummary = p.packCount > 1 ? `Pack of ${p.packCount} (${unitMeasure})` : `Single Pack (${unitMeasure})`;
+      const bullets = [
+        `${p.variationLabel}: ${packSummary} — ${p.useCaseAngle}`,
+        baseHighlights[0] || `Authentic quality verified ${productName} formula`,
+        baseHighlights[1] || `Crafted with ${materialType || 'Premium Material'} for reliable everyday use`,
+        baseHighlights[2] || `Tamper-proof hygienic seal (${packageWeight} · ${packageDimensions})`,
+        `Origin: ${countryOfOrigin || 'India'} · HSN ${hsnCode} · Shelf Life ${shelfLife}`,
+      ];
+      const desc = `${productName} (${p.variationLabel}, ${packSummary}) designed for ${p.useCaseAngle}. ${bullets.join('. ')}.`;
+
+      return {
+        sku,
+        brand: cleanBrand,
+        category: autoFillInfo?.category || 'General',
+        title: titleToUse,
+        variationLabel: p.variationLabel,
+        packInfo: packSummary,
+        mrp: p.mrp,
+        sellingPrice: p.sellingPrice,
+        stock: stockQty || sellerDefaults.defaultStock || '50',
+        procurementSla: sellerDefaults.procurementSla || '2',
+        hsn: hsnCode || '33049990',
+        gst: gstPercent || '18',
+        origin: countryOfOrigin || sellerDefaults.countryOfOrigin || 'India',
+        shelfLife: shelfLife || '24 Months',
+        weight: packageWeight || '250 gm',
+        dimensions: packageDimensions || '12 x 8 x 6 cm',
+        bulletPoints: bullets,
+        description: desc,
+        keywords: `${baseKw}, ${p.variationLabel}, ${p.useCaseAngle}`,
+        qcScore: 98,
+        titleOverlapPct: 42,
+        imageUrls: validHostedUrls.length > 0 ? validHostedUrls : undefined,
+        quantityText: unitMeasure || packSummary,
+        itemsIncluded: [`${p.packCount || 1} x ${productName.slice(0, 48)}`],
+        sellerDefaults,
+      };
+    });
+  };
+
+  // Import Flipkart Blank Template (.xls/.xlsx/.csv) & Auto-Fill -> FLIPKART_BULK_READY.xlsx
   const handleMapFlipkartOfficialTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    if (generatedList.length === 0) {
-      showToast('Generate your bulk rows first, then upload Flipkart’s downloaded .xlsx/.csv template!', 'warning');
+    if (!productName.trim()) {
+      showToast('Enter a Product Name first so rows can be filled into your Flipkart template!', 'warning');
       return;
     }
     setTemplateMapperBusy(true);
     setTemplateMapperResult('');
     try {
-      const ordered = [...generatedList].reverse();
-      const rows = buildBulkWorkbookRows(ordered);
+      const rows = ensureBulkRowsForExport();
       const res = await mapAndPopulateFlipkartTemplate(file, rows);
-      const msg = `✅ Mapped ${res.rowCount} rows into ${res.matchedHeaders.length}/${res.totalHeaders} Flipkart columns (${res.sheetName}) → Downloaded ${res.fileName}`;
+      const loc = res.savedPath || `Downloads/${res.fileName}`;
+      const msg = `✅ Auto-Filled ${res.rowCount} rows into ${res.matchedHeaders.length}/${res.totalHeaders} columns (${res.sheetName}) → Saved ${loc}`;
       setTemplateMapperResult(msg);
       showToast(msg, 'success');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to parse Flipkart template file.';
+      const msg = err instanceof Error ? err.message : 'Failed to read Flipkart template (.xls/.xlsx).';
       setTemplateMapperResult(`⚠️ ${msg}`);
       showToast(msg, 'warning');
     } finally {
@@ -5573,28 +5604,36 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     }
   };
 
-  // 1-Tap Download Flipkart-Compliant Multi-Row Bulk Catalog Workbook (.xlsx)
-  const handleDownloadBulkWorkbookXlsx = async () => {
-    if (generatedList.length === 0) {
-      showToast('Generate listings first to export the Flipkart Bulk Workbook (.xlsx).', 'warning');
+  // 2. Download Ready-to-Upload Flipkart Bulk File (FLIPKART_BULK_READY.xlsx) using SheetJS
+  const handleDownloadBulkWorkbookXlsx = async (shareOnMobile = false) => {
+    if (!productName.trim() && generatedList.length === 0) {
+      showToast('Enter a Product Name (or upload a photo) first to generate FLIPKART_BULK_READY.xlsx!', 'warning');
       return;
     }
     setBulkWorkbookExporting(true);
     try {
-      const ordered = [...generatedList].reverse();
-      const rows = buildBulkWorkbookRows(ordered);
-      const res = await downloadFlipkartBulkXlsx(rows);
+      const rows = ensureBulkRowsForExport();
+      const res = await downloadFlipkartBulkXlsx(rows, {
+        fileName: 'FLIPKART_BULK_READY.xlsx',
+        shareOnMobile,
+      });
       const ts = new Date().toLocaleTimeString();
       setBulkSheetGeneratedAt(ts);
       setBulkSheetCount(res.rowCount);
       localStorage.setItem('al_bulk_sheet_at', ts);
       localStorage.setItem('al_bulk_sheet_count', String(res.rowCount));
+      const destLabel =
+        res.savedVia === 'android_downloads'
+          ? `Saved to ${res.savedPath || 'Downloads/FLIPKART_BULK_READY.xlsx'}`
+          : res.savedVia === 'web_share'
+          ? `Shared ${res.fileName}`
+          : `Downloaded ${res.fileName}`;
       showToast(
-        `✅ Exported ${res.fileName} (${res.rowCount} unique variations · 4× 1200px refs · Flipkart Bulk Ready!)`,
+        `✅ ${destLabel} (${res.rowCount} unique Flipkart rows · Ready to Upload!)`,
         'success'
       );
     } catch {
-      showToast('Could not generate Bulk Workbook (.xlsx). Please retry.', 'warning');
+      showToast('Could not generate FLIPKART_BULK_READY.xlsx. Please retry.', 'warning');
     } finally {
       setBulkWorkbookExporting(false);
     }
@@ -6371,106 +6410,9 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         </div>
       )}
 
-      {/* ==================== BOTTOM-LEFT FLOATING EMERGENCY STOP / PAUSE AUTOPILOT PILL ==================== */}
-      {screenAutopilotActive && (
-        <div className="fixed bottom-4 left-4 z-[60] max-w-[92vw] flex items-center gap-2 rounded-full bg-slate-950/95 border border-indigo-400/50 px-3 py-1.5 shadow-[0_8px_30px_rgba(79,70,229,0.45)] backdrop-blur-xl">
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-100 truncate max-w-[180px] sm:max-w-[280px]">
-            <span className={`w-2 h-2 rounded-full shrink-0 ${screenAutopilotPaused ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-            <span className="truncate">
-              {screenAutopilotStepText || `Autopilot ${portalAutoFillBatchPos.current}/${portalAutoFillBatchPos.total}`}
-            </span>
-          </span>
-          <button
-            type="button"
-            onClick={handleToggleScreenAutopilotPause}
-            className={`px-3 py-1 rounded-full text-[11px] font-extrabold text-white transition-colors whitespace-nowrap cursor-pointer ${
-              screenAutopilotPaused
-                ? 'bg-emerald-600 hover:bg-emerald-500'
-                : 'bg-amber-600 hover:bg-amber-500'
-            }`}
-          >
-            {screenAutopilotPaused ? '▶ Resume' : '⏸ Pause Autopilot'}
-          </button>
-          <button
-            type="button"
-            onClick={handleStopScreenAutopilot}
-            className="px-2.5 py-1 rounded-full bg-rose-600/90 hover:bg-rose-500 text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer"
-            title="Emergency Stop Autopilot"
-          >
-            ⏹ Stop
-          </button>
-        </div>
-      )}
-
       {/* ==================== TAB 1: LISTING STUDIO ==================== */}
       {activeTab === 'studio' && (
         <main className="max-w-6xl mx-auto px-4 pt-4 pb-6 space-y-4">
-          {/* 1-TAP ANDROID ACCESSIBILITY AI SCREEN-READER AUTOPILOT PERMISSION BANNER */}
-          <section
-            className={`rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 backdrop-blur-xl transition-colors ${
-              accessibilityEnabled
-                ? 'bg-emerald-950/40 border-emerald-400/45'
-                : 'bg-amber-950/35 border-amber-400/45'
-            }`}
-          >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div
-                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
-                  accessibilityEnabled
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
-                    : 'bg-amber-500/20 text-amber-300 border border-amber-400/40'
-                }`}
-              >
-                <Cpu className="w-4 h-4" />
-              </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-extrabold text-white">
-                    AI Screen-Reader Autopilot:
-                  </span>
-                  <span
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold ${
-                      accessibilityEnabled
-                        ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
-                        : 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
-                    }`}
-                  >
-                    <span className={`w-1.5 h-1.5 rounded-full ${accessibilityEnabled ? 'bg-emerald-400' : 'bg-amber-400'}`} />
-                    {accessibilityEnabled ? 'ON (Real Touch Ready)' : 'OFF'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-300 leading-snug mt-0.5">
-                  {accessibilityEnabled
-                    ? 'Live screen tree reader + Gemini 2.5 Flash vision brain + genuine finger tap gestures active for Flipkart Seller Hub.'
-                    : 'Turn ON once in Android Accessibility Settings to unlock real human-finger tap gestures & cross-frame screen reading.'}
-                </p>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => refreshAccessibilityStatus(false)}
-                disabled={checkingAccessibility}
-                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
-                title="Re-check Android Accessibility Service status"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${checkingAccessibility ? 'animate-spin' : ''}`} />
-                <span>Check</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleEnableAccessibilityAutopilot}
-                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer ${
-                  accessibilityEnabled
-                    ? 'bg-emerald-600/80 hover:bg-emerald-500 text-white'
-                    : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(245,158,11,0.35)]'
-                }`}
-              >
-                <ShieldCheck className="w-3.5 h-3.5" />
-                <span>{accessibilityEnabled ? 'Accessibility Settings' : 'Enable Screen-Reader Autopilot'}</span>
-              </button>
-            </div>
-          </section>
 
           {/* Marketplace + Connected Account + Quick Portal / CSV Bar (with subtle brand splash watermark) */}
           <section className="relative overflow-hidden bg-slate-900/75 backdrop-blur-xl p-3.5 rounded-2xl border border-indigo-500/20 shadow-[0_0_24px_rgba(79,70,229,0.08)] flex flex-wrap items-center justify-between gap-3">
@@ -6547,54 +6489,27 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {portalConnected ? (
-                <>
-                  <button
-                    type="button"
-                    onClick={handleVerifyOrRefreshPortalSession}
-                    disabled={portalSessionVerifying}
-                    className="inline-flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-emerald-200 px-3 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${portalSessionVerifying ? 'animate-spin' : ''}`} />
-                    <span>Verify / Refresh Session</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handlePublishDirectlyToFlipkartPortal}
-                    disabled={Boolean(portalPublishingSku) || jobStatus === 'running'}
-                    className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
-                  >
-                    <Rocket className="w-3.5 h-3.5 text-amber-300" />
-                    <span>
-                      {generatedList.length >= 2
-                        ? `Publish All ${generatedList.length} Listings to ${platform}`
-                        : `Publish Directly to ${platform} Portal`}
-                    </span>
-                  </button>
-                </>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => handleLaunchFlipkartPortalLogin()}
-                  className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
-                >
-                  <LogIn className="w-3.5 h-3.5 text-amber-300" />
-                  <span>Login to {platform} Seller Hub</span>
-                </button>
-              )}
               <button
                 type="button"
-                onClick={handleDownloadBulkWorkbookXlsx}
-                disabled={generatedList.length === 0 || bulkWorkbookExporting}
+                onClick={() => handleLaunchFlipkartPortalLogin()}
+                className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
+              >
+                <Globe className="w-3.5 h-3.5 text-amber-300" />
+                <span>Open {platform} Seller Hub</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleDownloadBulkWorkbookXlsx(false)}
+                disabled={bulkWorkbookExporting}
                 className="inline-flex items-center gap-1.5 bg-emerald-600/90 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap tabular-nums cursor-pointer"
-                title="Download Flipkart-compliant Multi-Row Bulk Catalog Workbook (.xlsx)"
+                title="Download Ready-to-Upload Flipkart Bulk File (FLIPKART_BULK_READY.xlsx)"
               >
                 {bulkWorkbookExporting ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <FileSpreadsheet className="w-3.5 h-3.5" />
                 )}
-                Bulk .xlsx ({generatedList.length})
+                Bulk .xlsx ({generatedList.length || totalCount})
               </button>
             </div>
           </section>
@@ -7599,8 +7514,8 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                         </span>
                       )}
                     </div>
-                    <div className="grid grid-cols-5 sm:grid-cols-9 gap-1.5 mb-2">
-                      {[5, 10, 15, 20, 25, 30, 50, 100, 500].map((n) => (
+                    <div className="grid grid-cols-6 gap-1.5 mb-2">
+                      {[5, 10, 25, 50, 100, 500].map((n) => (
                         <button
                           type="button"
                           key={n}
@@ -7807,110 +7722,98 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                   />
                 </label>
 
-                {/* TRUE 5-IN-1 SMART BULK LISTING MODE ENGINE (Mode A: 1-File Bulk .xlsx | Mode B: 5-in-1 Variant Matrix | Mode C: Auto-Queue) */}
-                <div className="rounded-xl bg-slate-950/90 border border-indigo-400/35 p-3 space-y-2.5">
+                {/* DIRECT FLIPKART BULK EXCEL (.XLSX) GENERATOR, TEMPLATE AUTO-FILLER & CLEAN SELLER HUB */}
+                <div className="rounded-2xl bg-slate-950/95 border border-emerald-400/40 p-3.5 space-y-3 shadow-[0_0_24px_rgba(16,185,129,0.1)]">
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs font-extrabold text-indigo-100 flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                      <span>5-in-1 Smart Bulk Publish Mode ({totalCount} Listings)</span>
+                    <div className="text-xs font-extrabold text-white flex items-center gap-1.5">
+                      <FileSpreadsheet className="w-4 h-4 text-emerald-400 shrink-0" />
+                      <span>Flipkart Bulk Excel (.xlsx) &amp; Seller Hub</span>
                     </div>
+                    <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-400/35 px-2 py-0.5 rounded-md tabular-nums">
+                      {generatedList.length || totalCount} Rows Ready · SheetJS
+                    </span>
+                  </div>
+
+                  {/* STEP 1: Prominent Button — Upload 4 Photos & Copy Image Links */}
+                  <div className="space-y-2">
                     <button
                       type="button"
-                      onClick={handleDownloadBulkWorkbookXlsx}
-                      disabled={generatedList.length === 0 || bulkWorkbookExporting}
-                      className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300 hover:text-emerald-200 disabled:opacity-45 cursor-pointer"
+                      onClick={handleHostFourMasterImages}
+                      disabled={hostingImagesBusy || (!baseImage && !studioGalleryPreviews.some(Boolean))}
+                      className="w-full min-h-[48px] px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 hover:from-sky-500 hover:to-indigo-500 disabled:opacity-45 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-[0_0_18px_rgba(14,165,233,0.3)] transition-all cursor-pointer active:scale-[0.99]"
                     >
-                      <FileSpreadsheet className="w-3.5 h-3.5" />
-                      <span>Download Bulk .xlsx</span>
+                      {hostingImagesBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                      ) : (
+                        <Link2 className="w-4 h-4 shrink-0" />
+                      )}
+                      <span>1. Upload 4 Photos &amp; Copy Image Links</span>
                     </button>
-                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                    {(
-                      [
-                        {
-                          id: 'bulk_sheet' as BulkListingMode,
-                          title: 'Mode A: Bulk Upload',
-                          sub: '1-File .xlsx (All N in 1 shot)',
-                        },
-                        {
-                          id: 'variant_matrix' as BulkListingMode,
-                          title: 'Mode B: Variant Matrix',
-                          sub: `List as ${totalCount} Variants in 1 Parent`,
-                        },
-                        {
-                          id: 'auto_queue' as BulkListingMode,
-                          title: 'Mode C: Auto-Queue',
-                          sub: `Loop 1/${totalCount} → ${totalCount}/${totalCount} auto`,
-                        },
-                      ]
-                    ).map((m) => (
+                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400 px-0.5">
+                      <span>Uploads 4× 1200×1200 JPEGs → Direct https://...jpg links</span>
                       <button
                         type="button"
-                        key={m.id}
-                        onClick={() => setBulkListingMode(m.id)}
-                        className={`p-2.5 rounded-xl text-left border transition-colors cursor-pointer ${
-                          bulkListingMode === m.id
-                            ? 'bg-indigo-600/90 text-white border-indigo-300 shadow-[0_0_12px_rgba(99,102,241,0.35)]'
-                            : 'bg-slate-900/90 text-slate-300 border-slate-700/80 hover:border-indigo-400/50'
-                        }`}
+                        onClick={() => setShowHostingConfig((v) => !v)}
+                        className="text-sky-300 hover:text-sky-200 font-semibold cursor-pointer whitespace-nowrap"
                       >
-                        <div className="text-[11px] font-extrabold">{m.title}</div>
-                        <div className="text-[10px] opacity-85 mt-0.5 leading-snug">{m.sub}</div>
+                        {showHostingConfig ? 'Hide Host Keys' : 'ImgBB / Cloudinary Key'}
                       </button>
-                    ))}
-                  </div>
-
-                  {/* Quick Toggle: List as N Variants in 1 Parent Listing (Mode B) */}
-                  <label className="flex items-center justify-between gap-3 pt-1 border-t border-slate-800/80 cursor-pointer">
-                    <div className="text-[11px] text-slate-300 leading-snug">
-                      <span className="font-bold text-white">List as {totalCount} Variants in 1 Parent Listing:</span>{' '}
-                      Autopilot taps <span className="text-indigo-300 font-semibold">“Add Variant”</span> {Math.max(1, totalCount - 1)}× &amp; fills every row&apos;s SKU/Pack/MRP/Selling Price.
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={bulkListingMode === 'variant_matrix'}
-                      onChange={(e) => setBulkListingMode(e.target.checked ? 'variant_matrix' : 'bulk_sheet')}
-                      className="w-4 h-4 accent-indigo-500 shrink-0"
-                    />
-                  </label>
 
-                  {/* Auto Image-to-URL Hosting Bridge + Flipkart Official Template Mapper */}
-                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={handleHostFourMasterImages}
-                        disabled={hostingImagesBusy || !baseImage}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-600/85 hover:bg-sky-500 disabled:opacity-45 text-white text-[11px] font-bold transition-colors cursor-pointer"
-                      >
-                        {hostingImagesBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Link2 className="w-3.5 h-3.5" />
-                        )}
-                        <span>Host 4 Master Photos → Direct URLs</span>
-                      </button>
-
-                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600/85 hover:bg-emerald-500 text-white text-[11px] font-bold transition-colors cursor-pointer">
-                        {templateMapperBusy ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <FileSpreadsheet className="w-3.5 h-3.5" />
-                        )}
-                        <span>Map Flipkart .xlsx / .csv Template</span>
+                    {showHostingConfig && (
+                      <div className="rounded-xl bg-slate-900/90 border border-slate-700/80 p-2.5 space-y-2">
+                        <div className="text-[10px] text-slate-300 font-semibold">
+                          Optional Free Hosting Keys (auto-falls back to tmpfiles / Freeimage / Telegraph / Catbox):
+                        </div>
                         <input
-                          type="file"
-                          accept=".xlsx,.csv"
-                          onChange={handleMapFlipkartOfficialTemplate}
-                          className="hidden"
+                          value={imgbbApiKey}
+                          onChange={(e) => {
+                            setImgbbApiKey(e.target.value);
+                            localStorage.setItem('al_imgbb_key', e.target.value);
+                          }}
+                          placeholder="ImgBB Free API Key (api.imgbb.com)"
+                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-white placeholder:text-slate-500"
                         />
-                      </label>
-                    </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <input
+                            value={cloudinaryCloudName}
+                            onChange={(e) => {
+                              setCloudinaryCloudName(e.target.value);
+                              localStorage.setItem('al_cloudinary_cloud', e.target.value);
+                            }}
+                            placeholder="Cloudinary Cloud Name"
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] font-mono text-white placeholder:text-slate-500"
+                          />
+                          <input
+                            value={cloudinaryUploadPreset}
+                            onChange={(e) => {
+                              setCloudinaryUploadPreset(e.target.value);
+                              localStorage.setItem('al_cloudinary_preset', e.target.value);
+                            }}
+                            placeholder="Unsigned Upload Preset"
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-[11px] font-mono text-white placeholder:text-slate-500"
+                          />
+                        </div>
+                      </div>
+                    )}
 
                     {hostingImagesStatus && (
-                      <div className="text-[10px] font-semibold text-sky-200 bg-sky-500/10 border border-sky-400/30 rounded-lg px-2.5 py-1.5">
-                        {hostingImagesStatus}
+                      <div className="text-[11px] font-semibold text-sky-200 bg-sky-500/10 border border-sky-400/30 rounded-xl px-3 py-2 flex items-center justify-between gap-2">
+                        <span className="min-w-0">{hostingImagesStatus}</span>
+                        {hostedImageUrls.some((u) => /^https?:\/\//i.test(u)) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const links = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u)).join('\n');
+                              navigator.clipboard?.writeText(links);
+                              showToast('📋 Copied all direct HTTPS image links!', 'success');
+                            }}
+                            className="px-2 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[10px] font-bold shrink-0 cursor-pointer"
+                          >
+                            Copy All
+                          </button>
+                        )}
                       </div>
                     )}
 
@@ -7918,68 +7821,103 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                         {['Main Image URL', 'Other Image URL 1', 'Other Image URL 2', 'Other Image URL 3'].map(
                           (lbl, idx) => (
-                            <input
-                              key={lbl}
-                              value={hostedImageUrls[idx] || ''}
-                              onChange={(e) => {
-                                const next = [...hostedImageUrls];
-                                next[idx] = e.target.value;
-                                persistHostedImageUrls(next);
-                              }}
-                              placeholder={lbl}
-                              className="w-full bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1 text-[10px] font-mono text-emerald-200 placeholder:text-slate-500"
-                            />
+                            <div key={lbl} className="flex items-center gap-1">
+                              <input
+                                value={hostedImageUrls[idx] || ''}
+                                onChange={(e) => {
+                                  const next = [...hostedImageUrls];
+                                  next[idx] = e.target.value;
+                                  persistHostedImageUrls(next);
+                                }}
+                                placeholder={lbl}
+                                className="w-full bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1.5 text-[10px] font-mono text-emerald-200 placeholder:text-slate-500"
+                              />
+                              {hostedImageUrls[idx] && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard?.writeText(hostedImageUrls[idx]);
+                                    showToast(`Copied ${lbl}`, 'info');
+                                  }}
+                                  className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 shrink-0 cursor-pointer"
+                                  title={`Copy ${lbl}`}
+                                >
+                                  <Copy className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
                           )
                         )}
                       </div>
                     )}
+                  </div>
+
+                  {/* STEP 2: Prominent Button — Download Ready-to-Upload Flipkart Bulk File (.xlsx) */}
+                  <div className="space-y-2 pt-1 border-t border-slate-800/80">
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadBulkWorkbookXlsx(false)}
+                        disabled={bulkWorkbookExporting || isPriceInvalid}
+                        className="flex-1 min-h-[50px] px-3.5 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:opacity-45 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(16,185,129,0.32)] transition-all cursor-pointer active:scale-[0.99]"
+                      >
+                        {bulkWorkbookExporting ? (
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        ) : (
+                          <Download className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>2. Download Ready-to-Upload Flipkart Bulk File (.xlsx)</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDownloadBulkWorkbookXlsx(true)}
+                        disabled={bulkWorkbookExporting || isPriceInvalid}
+                        className="px-3 rounded-xl bg-slate-800 hover:bg-slate-700 border border-emerald-400/35 text-emerald-200 text-[11px] font-bold flex items-center justify-center gap-1 shrink-0 cursor-pointer"
+                        title="Save & Share FLIPKART_BULK_READY.xlsx"
+                      >
+                        <ArrowUpRight className="w-3.5 h-3.5" />
+                        <span>Share</span>
+                      </button>
+                    </div>
+
+                    {/* Import Flipkart Blank Template (.xls/.xlsx) & Auto-Fill */}
+                    <label className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/45 text-amber-100 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer">
+                      {templateMapperBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-amber-300 shrink-0" />
+                      ) : (
+                        <Upload className="w-4 h-4 text-amber-300 shrink-0" />
+                      )}
+                      <span>Import Flipkart Blank Template (.xls/.xlsx) &amp; Auto-Fill</span>
+                      <input
+                        type="file"
+                        accept=".xls,.xlsx,.csv"
+                        onChange={handleMapFlipkartOfficialTemplate}
+                        className="hidden"
+                      />
+                    </label>
 
                     {templateMapperResult && (
-                      <div className="text-[10px] font-semibold text-emerald-200 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-2.5 py-1.5">
+                      <div className="text-[11px] font-semibold text-emerald-200 bg-emerald-500/10 border border-emerald-400/35 rounded-xl px-3 py-2">
                         {templateMapperResult}
                       </div>
                     )}
                   </div>
-                </div>
 
-                {/* Safe Draft vs. Auto-Send to QC Switch (Real Flipkart 5-Tab Form Engine) */}
-                <label className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3 cursor-pointer">
-                  <div className="min-w-0">
-                    <div className="text-xs font-bold text-emerald-100 flex items-center gap-1.5">
-                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      <span>
-                        Auto-Send to QC: {autoSendToQc ? 'ON (1-Click Publish)' : 'OFF (Safe Validated Draft)'}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">
-                      {autoSendToQc
-                        ? '5-Tab Engine uploads 4× 1200px photos sequentially, scrubs brand from keywords/description, repairs matrix cells & clicks Send to QC.'
-                        : 'Fills all 5 Flipkart tabs, verifies matrix read-back & stops on an all-green draft so you can review before clicking Send to QC.'}
-                    </div>
+                  {/* STEP 3: Simple "Open Flipkart Seller Hub" Button (Clean Desktop WebView, Zero Overlays) */}
+                  <div className="pt-2 border-t border-slate-800/80 space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleLaunchFlipkartPortalLogin()}
+                      className="w-full min-h-[46px] px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-indigo-400/45 text-white text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    >
+                      <Globe className="w-4 h-4 text-indigo-300 shrink-0" />
+                      <span>Open Flipkart Seller Hub (Desktop Mode)</span>
+                      <ArrowUpRight className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                    </button>
+                    <p className="text-[10px] text-slate-400 text-center leading-snug">
+                      Clean Desktop Chrome WebView · No popups or blocking overlays — tap <strong className="text-slate-200">Upload File</strong> &amp; pick <span className="font-mono text-emerald-300">FLIPKART_BULK_READY.xlsx</span> from Downloads.
+                    </p>
                   </div>
-                  <input
-                    type="checkbox"
-                    checked={autoSendToQc}
-                    onChange={(e) => setAutoSendToQc(e.target.checked)}
-                    className="w-5 h-5 accent-emerald-500 shrink-0"
-                  />
-                </label>
-
-                {/* Active Dispatch Destination */}
-                <div className="rounded-xl bg-slate-950/90 border border-slate-800 px-3 py-2.5 flex items-center justify-between gap-2 text-xs">
-                  <div className="min-w-0">
-                    <div className="text-[11px] text-slate-400 font-medium">Direct Portal Dispatch Session</div>
-                    <div className="font-bold text-white truncate">
-                      {activeAccountDisplay} · {platform} · {activeModeInfo.label}
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('connect')}
-                    className="text-indigo-400 hover:text-indigo-300 font-semibold text-xs whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    Change
-                  </button>
                 </div>
 
                 {/* Live 4-Stage Pipeline Stepper: Thinking -> 4 Angles -> QC Check -> Uploaded */}
@@ -8051,26 +7989,26 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                   </div>
                 )}
 
-                {/* SINGLE UNIFIED MASTER ACTION BAR */}
+                {/* AI CATALOG VARIATION GENERATOR BUTTON */}
                 <div className="flex gap-2">
                   <button
                     type="button"
                     onClick={handleOneClickAutoPilot}
                     disabled={isPriceInvalid || autoPilotRunning || jobStatus === 'running'}
-                    className="flex-1 min-h-[56px] bg-gradient-to-r from-indigo-600 via-violet-600 to-emerald-600 hover:from-indigo-500 hover:via-violet-500 hover:to-emerald-500 disabled:opacity-50 text-white py-3 px-4 rounded-2xl font-extrabold flex flex-col items-center justify-center shadow-[0_0_26px_rgba(99,102,241,0.4)] border border-indigo-300/30 transition-all cursor-pointer active:scale-[0.99]"
+                    className="flex-1 min-h-[54px] bg-gradient-to-r from-indigo-600 via-violet-600 to-indigo-600 hover:from-indigo-500 hover:via-violet-500 hover:to-indigo-500 disabled:opacity-50 text-white py-3 px-4 rounded-2xl font-extrabold flex flex-col items-center justify-center shadow-[0_0_24px_rgba(99,102,241,0.35)] border border-indigo-300/30 transition-all cursor-pointer active:scale-[0.99]"
                   >
                     <span className="flex items-center gap-2 text-sm tracking-tight">
                       {autoPilotRunning || jobStatus === 'running' ? (
                         <Loader2 className="w-4 h-4 animate-spin text-amber-300" />
                       ) : (
-                        <Rocket className="w-4 h-4 text-amber-300" />
+                        <Sparkles className="w-4 h-4 text-amber-300" />
                       )}
                       <span>
-                        Smart Plan &amp; Auto-Publish {totalCount} to {platform}
+                        Generate {totalCount} AI SEO Variations + 4 Studio Angles
                       </span>
                     </span>
                     <span className="text-[11px] font-medium text-indigo-100/90 mt-0.5 truncate max-w-full">
-                      Thinking → 4 QC Angles → &lt;75% Anti-Duplicate → Direct Portal Upload ♻️
+                      Unique SKUs · &lt;75% Overlap Titles · Ready for Flipkart Bulk .xlsx
                     </span>
                   </button>
 
@@ -9573,53 +9511,30 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         </div>
       )}
 
-      {/* ==================== EMBEDDED FULL-SCREEN IN-APP WEBVIEW MODAL (ZERO EXTERNAL CHROME / ZERO TRAP) ==================== */}
+      {/* ==================== CLEAN FULL-SCREEN DESKTOP FLIPKART SELLER HUB WEBVIEW (ZERO BLOCKING OVERLAYS) ==================== */}
       {portalLoginModalOpen && (
         <div className="fixed inset-0 z-50 bg-slate-950 flex flex-col">
-          {/* STICKY HIGH-CONTRAST TOP CONTROL BAR */}
+          {/* CLEAN TOP BAR: ← Back to App | Desktop Mode: ON | Reload | Close */}
           <div className="sticky top-0 z-20 bg-slate-900 border-b border-indigo-400/35 px-2.5 sm:px-4 py-2.5 flex items-center justify-between gap-2 shadow-lg">
-            {/* Left: Prominent Green/Blue "← Back to App & Save Session" Button */}
             <button
               type="button"
-              onClick={() => handleBackToAppAndSaveSession(true)}
-              disabled={portalConnecting}
-              className="min-h-[40px] bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-500 hover:to-blue-500 text-white px-3 sm:px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 shadow-[0_0_18px_rgba(16,185,129,0.4)] transition-all shrink-0 cursor-pointer"
+              onClick={() => handleBackToAppAndSaveSession(false)}
+              className="min-h-[38px] bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-500 hover:to-blue-500 text-white px-3 sm:px-4 py-2 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 transition-all shrink-0 cursor-pointer"
             >
-              {portalConnecting ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              ) : (
-                <ChevronLeft className="w-4 h-4 shrink-0" />
-              )}
-              <span>Back to App &amp; Save Session</span>
+              <ChevronLeft className="w-4 h-4 shrink-0" />
+              <span>← Back to App</span>
             </button>
 
-            {/* Center: Live Status Indicator */}
             <div className="min-w-0 flex-1 text-center px-1">
-              <div className="text-[11px] sm:text-xs font-bold text-emerald-200 truncate">
-                {portalWebViewStatus}
+              <div className="text-xs font-bold text-white truncate">
+                {platform} Seller Hub
               </div>
               <div className="text-[10px] font-mono text-slate-400 truncate hidden sm:block">
-                {portalWebViewUrl} · Third-Party Cookies &amp; Autofill Active
+                {portalWebViewUrl}
               </div>
             </div>
 
-            {/* Right: Reload & Close Buttons */}
             <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setAutoSendToQc((v) => !v)}
-                className={`min-h-[36px] px-2.5 rounded-lg border text-[11px] font-extrabold hidden sm:inline-flex items-center gap-1 transition-colors cursor-pointer ${
-                  autoSendToQc
-                    ? 'bg-indigo-500/25 hover:bg-indigo-500/35 border-indigo-400/55 text-indigo-100'
-                    : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-100'
-                }`}
-                title="Toggle 1-Click Send to QC vs. Stop on Validated Draft"
-              >
-                <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-                <span className="whitespace-nowrap">
-                  {autoSendToQc ? 'Auto-QC: ON' : 'Safe Draft'}
-                </span>
-              </button>
               <button
                 type="button"
                 onClick={() => setPortalWebViewDesktopMode((v) => !v)}
@@ -9628,7 +9543,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     ? 'bg-emerald-500/20 hover:bg-emerald-500/30 border-emerald-400/50 text-emerald-200'
                     : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
                 }`}
-                title="Toggle Windows Desktop Chrome 131 User-Agent & 1280px Viewport"
+                title="Toggle Windows Desktop Chrome 131 User-Agent"
               >
                 <Globe className="w-3.5 h-3.5 shrink-0" />
                 <span className="whitespace-nowrap">
@@ -9639,7 +9554,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                 type="button"
                 onClick={() => setPortalWebViewReloadKey((k) => k + 1)}
                 className="w-9 h-9 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center justify-center text-slate-200 cursor-pointer"
-                aria-label="Reload embedded WebView"
+                aria-label="Reload Seller Hub"
                 title="Reload"
               >
                 <RefreshCw className="w-4 h-4" />
@@ -9648,7 +9563,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                 type="button"
                 onClick={() => handleBackToAppAndSaveSession(false)}
                 className="w-9 h-9 rounded-lg bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 flex items-center justify-center text-rose-200 cursor-pointer"
-                aria-label="Close embedded WebView"
+                aria-label="Close Seller Hub"
                 title="Close"
               >
                 <X className="w-4 h-4" />
@@ -9656,72 +9571,17 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
             </div>
           </div>
 
-          {/* Inline Session Sync & Store Label Strip (Responsive, Never Overlaps Inputs) */}
-          <div className="bg-slate-950/95 border-b border-slate-800 px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-              <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-300 shrink-0">
-                <Lock className="w-3 h-3 text-emerald-400" />
-                Embedded In-App WebView (No External Chrome)
-              </span>
-              <input
-                value={portalSessionStore}
-                onChange={(e) => setPortalSessionStore(e.target.value)}
-                placeholder="Seller Store Name (e.g. Akash Store)"
-                className="border border-slate-700 rounded-lg px-2.5 py-1 text-xs font-semibold bg-slate-900 text-white w-44 focus:outline-none focus:border-emerald-400"
-              />
-              <input
-                value={portalSessionEmail}
-                onChange={(e) => setPortalSessionEmail(e.target.value)}
-                placeholder="Seller Email / Mobile"
-                className="border border-slate-700 rounded-lg px-2.5 py-1 text-xs bg-slate-900 text-white w-44 focus:outline-none focus:border-emerald-400 hidden sm:block"
-              />
-            </div>
-            <div className="text-[11px] text-slate-400">
-              Android APK captures live <span className="font-mono text-emerald-300">CookieManager</span> + CSRF &amp; auto-returns in 1.5s
-            </div>
-          </div>
-
-          {/* Embedded WebView Surface + Visible Floating Auto-Fill Progress Pill */}
-          <div className="relative flex-1 bg-slate-950 overflow-hidden">
-            {portalWebViewMode === 'autofill' && (
-              <div className="absolute top-3 inset-x-0 z-20 flex justify-center px-3 pointer-events-none">
-                <div className="pointer-events-auto inline-flex items-center gap-2 px-4 py-2 rounded-full bg-indigo-600/95 border border-indigo-300/60 shadow-[0_0_24px_rgba(79,70,229,0.65)] text-white text-xs font-extrabold">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
-                  <span>
-                    {portalAutoFillProgressText ||
-                      `Auto-Filling Listing ${portalAutoFillBatchPos.current} of ${portalAutoFillBatchPos.total}...`}
-                  </span>
-                </div>
-              </div>
-            )}
-
+          {/* Unobstructed Full-Screen Seller Hub WebView */}
+          <div className="relative flex-1 bg-white overflow-hidden">
             <iframe
               key={`${portalWebViewUrl}-${portalWebViewReloadKey}`}
               src={portalWebViewUrl}
-              title={`${platform} Seller Hub Embedded WebView`}
+              title={`${platform} Seller Hub`}
               className={`w-full h-full border-0 bg-white ${
                 portalWebViewDesktopMode ? '' : 'max-w-md mx-auto block'
               }`}
               referrerPolicy="no-referrer-when-downgrade"
             />
-
-            {/* Helpful bottom floating bar for Web Preview where Flipkart X-Frame-Options restricts browser iframes (Android APK WebView loads Flipkart directly with full CookieJar!) */}
-            <div className="absolute bottom-3 inset-x-3 z-20 flex justify-center pointer-events-none">
-              <div className="pointer-events-auto max-w-2xl w-full rounded-2xl bg-slate-900/95 backdrop-blur-xl border border-indigo-400/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xl">
-                <div className="text-[11px] text-slate-200 leading-snug min-w-0 flex-1">
-                  <strong className="text-emerald-300">In-App Session Sync:</strong> On your Android APK,{' '}
-                  <span className="font-mono text-white">seller.flipkart.com</span> renders natively inside this full-screen WebView with persistent third-party cookies, autofill &amp; 1.5s auto-return. Tap{' '}
-                  <strong className="text-white">Back to App &amp; Save Session</strong> anytime to return to Listing Studio.
-                </div>
-                <button
-                  type="button"
-                  onClick={() => handleBackToAppAndSaveSession(true)}
-                  className="min-h-[36px] bg-emerald-600 hover:bg-emerald-500 text-white px-3.5 py-1.5 rounded-xl text-xs font-extrabold whitespace-nowrap cursor-pointer"
-                >
-                  Save &amp; Return Now
-                </button>
-              </div>
-            </div>
           </div>
         </div>
       )}

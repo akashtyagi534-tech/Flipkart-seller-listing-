@@ -242,6 +242,12 @@ interface NativeFlipkartPortalPlugin {
     stepBanner?: string;
   }) => Promise<{ injected: boolean }>;
   getDeviceThermalStatus?: () => Promise<NativeDeviceThermalResult>;
+  saveFileToDownloads?: (opts: {
+    fileName: string;
+    base64: string;
+    mimeType?: string;
+    shareAfterSave?: boolean;
+  }) => Promise<{ saved: boolean; path?: string; reason?: string }>;
   addListener?: (
     eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep' | 'autopilotPauseToggled' | 'gatedBrandAlert',
     listenerFunc: (data: Record<string, unknown>) => void
@@ -297,23 +303,42 @@ export async function openNativeEmbeddedPortalWebView(opts: {
   try {
     const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
     if (!plugin?.openPortalWebView) return false;
-    const autoFillScript = opts.autoFillPayload
-      ? buildFullDataTransferAutoInjectorScript(opts.autoFillPayload)
-      : '';
+    // Direct clean Desktop WebView (no synthetic React auto-clicker scripts or blocking overlays)
     await plugin.openPortalWebView({
       url: opts.url,
-      mode: opts.mode,
-      autoFillPayloadJson: opts.autoFillPayload ? JSON.stringify(opts.autoFillPayload) : '',
-      autoFillScript,
-      listingIndex: opts.listingIndex ?? 1,
-      totalListings: opts.totalListings ?? 1,
+      mode: 'login',
+      autoFillPayloadJson: '',
+      autoFillScript: '',
+      listingIndex: 1,
+      totalListings: 1,
       storeHint: opts.storeHint ?? '',
       desktopMode: opts.desktopMode !== false,
-      autoSendToQc: opts.autoSendToQc !== false,
+      autoSendToQc: false,
     });
     return true;
   } catch {
     return false;
+  }
+}
+
+export async function saveFileToNativeDownloads(opts: {
+  fileName: string;
+  base64: string;
+  mimeType?: string;
+  shareAfterSave?: boolean;
+}): Promise<{ saved: boolean; path?: string; reason?: string } | null> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.saveFileToDownloads) return null;
+    return await plugin.saveFileToDownloads({
+      fileName: opts.fileName,
+      base64: opts.base64,
+      mimeType:
+        opts.mimeType || 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      shareAfterSave: Boolean(opts.shareAfterSave),
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -1084,9 +1109,71 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return count;
   };
 
-  // AUTO-DISMISS ALL VIDEO-VERIFIED FLIPKART TUTORIAL & VARIANT POPUP MODALS BEFORE ANY TAB/FORM ACTION
+  // AUTO-DISMISS ALL VIDEO-VERIFIED FLIPKART TUTORIAL, 3-STEP BULK & VARIANT POPUP MODALS BEFORE ANY TAB/FORM ACTION
+  const findModalTopRightClose = (scope) => {
+    if (!scope) return null;
+    const explicitClose = scope.querySelector(
+      'button[aria-label*="close" i], [aria-label*="close" i], [data-testid*="close" i], button[class*="close" i], [class*="close-icon" i], [class*="closeIcon" i], [class*="cross" i], svg[class*="close" i]'
+    );
+    if (explicitClose && isVisible(explicitClose)) return explicitClose;
+
+    const sRect = scope.getBoundingClientRect ? scope.getBoundingClientRect() : null;
+    const candidates = Array.from(scope.querySelectorAll('button, a, span, div[role="button"], svg, i')).filter(isVisible);
+    for (const el of candidates) {
+      const txt = (el.textContent || '').replace(/\\s+/g, '').trim();
+      if (/^(✕|×|✖|x|close)$/i.test(txt)) return el;
+    }
+    if (sRect && sRect.width > 120 && sRect.height > 80) {
+      const cornerBtn = candidates.find((el) => {
+        const r = el.getBoundingClientRect();
+        const isSmall = r.width >= 12 && r.width <= 56 && r.height >= 12 && r.height <= 56;
+        const isTopRight = r.right >= sRect.right - 95 && r.top <= sRect.top + 95;
+        const txt = (el.textContent || '').trim();
+        return isSmall && isTopRight && txt.length <= 5;
+      });
+      if (cornerBtn) return cornerBtn;
+    }
+    return null;
+  };
+
   const dismissKnownFlipkartModals = async () => {
     const bodyTxt = (document.body?.innerText || '').toLowerCase();
+
+    // Modal 0 (HIGHEST PRIORITY): "List listings in bulk with 3 steps" walkthrough modal ->
+    // Click top-right × close button immediately, OR step through bottom-right blue Next -> Next -> Done!
+    if (/listings?\\s+in\\s+bulk\\s+with\\s+3\\s+steps|list\\s+listings?\\s+in\\s+bulk|in\\s+bulk\\s+with\\s+3\\s+steps|step\\s+[123]\\s+of\\s+3/i.test(bodyTxt)) {
+      const modalScopes = Array.from(
+        document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal" i], [class*="popup" i], [class*="overlay" i], [class*="tour" i], [class*="walkthrough" i], [class*="onboarding" i]')
+      ).filter(isVisible);
+      const bulkModal = modalScopes.find((m) =>
+        /bulk|3\\s+steps|step\\s+[123]|next|done|template|vertical/i.test((m.textContent || '').toLowerCase())
+      ) || modalScopes[0] || null;
+
+      // Priority 1: Top-right × close button
+      const closeX = findModalTopRightClose(bulkModal) ||
+        findVisibleByRegex(/^\\s*(✕|×|✖|x|close|skip)\\s*$/i, 'button, span, a, div[role="button"]');
+      if (closeX && clickClickable(closeX)) {
+        logStep('Auto-Closed "List listings in bulk with 3 steps" Modal (×)');
+        await sleep(650);
+        return true;
+      }
+
+      // Priority 2: Bottom-right blue Next / Done / Got it / Finish button (Next -> Next -> Done)
+      let stepBtn = null;
+      if (bulkModal) {
+        stepBtn = Array.from(bulkModal.querySelectorAll('button, a, span, div[role="button"]')).find(
+          (b) => isVisible(b) && /^\\s*(done|finish|got\\s+it|next|continue|skip|ok)\\s*$/i.test((b.textContent || '').trim())
+        );
+      }
+      if (!stepBtn) {
+        stepBtn = findVisibleByRegex(/^\\s*(done|finish|got\\s+it|next|skip)\\s*$/i, 'button, a, div[role="button"]');
+      }
+      if (stepBtn && clickClickable(stepBtn)) {
+        logStep('Auto-Stepped "List listings in bulk with 3 steps" Modal -> ' + ((stepBtn.textContent || 'Next').trim()));
+        await sleep(650);
+        return true;
+      }
+    }
 
     // Modal A: "A new way to add your variants!" -> immediately click blue "Continue" button
     if (/a\\s+new\\s+way\\s+to\\s+add\\s+your\\s+variants|new\\s+way\\s+to\\s+add.*variant/i.test(bodyTxt)) {
@@ -1107,30 +1194,34 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       }
     }
 
-    // Modal B: "How to Create a Single Listing" YouTube modal or generic tutorial modal -> click top-right X or Continue
-    if (/how\\s+to\\s+create\\s+a\\s+single\\s+listing|watch\\s+video|quick\\s+guide|tutorial/i.test(bodyTxt)) {
+    // Modal B: "How to Create a Single Listing" YouTube modal or generic tutorial modal -> click top-right X or Next/Done/Continue
+    if (/how\\s+to\\s+create\\s+a\\s+single\\s+listing|watch\\s+video|quick\\s+guide|tutorial|3\\s+steps/i.test(bodyTxt)) {
+      const visibleModals = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"], [class*="modal" i]')).filter(isVisible);
       const closeBtn =
+        findModalTopRightClose(visibleModals[0]) ||
         document.querySelector('[role="dialog"] button[aria-label*="close" i], [class*="modal" i] button[class*="close" i], [class*="modal" i] [class*="close" i], [role="dialog"] svg[class*="close" i]') ||
-        findVisibleByRegex(/^\\s*(✕|×|x|close|skip|continue|got\\s+it)\\s*$/i, 'button, span, a, div[role="button"]');
+        findVisibleByRegex(/^\\s*(✕|×|x|close|skip|done|next|continue|got\\s+it)\\s*$/i, 'button, span, a, div[role="button"]');
       if (closeBtn && clickClickable(closeBtn)) {
-        logStep('Auto-Dismissed Tutorial Modal (✕ / Continue)');
+        logStep('Auto-Dismissed Tutorial Modal (' + ((closeBtn.textContent || '×').trim().slice(0, 16)) + ')');
         await sleep(650);
         return true;
       }
     }
 
-    // Modal C: Any visible dialog with an explicit Continue / Got It / Close X button
+    // Modal C: Any visible dialog with an explicit Close X / Next / Done / Continue / Got It button
     const visibleDialog = Array.from(document.querySelectorAll('[role="dialog"], [aria-modal="true"]')).find(isVisible);
     if (visibleDialog) {
       const dialogTxt = (visibleDialog.textContent || '').toLowerCase();
       if (!/gated\\s+brand|brand\\s+approval|confirm\\s+delete/i.test(dialogTxt)) {
+        const closeX = findModalTopRightClose(visibleDialog);
         const actionBtn =
+          closeX ||
           Array.from(visibleDialog.querySelectorAll('button, a, div[role="button"]')).find(
-            (b) => isVisible(b) && /^\\s*(continue|got\\s+it|skip|close|✕|×)\\s*$/i.test((b.textContent || '').trim())
+            (b) => isVisible(b) && /^\\s*(done|finish|next|continue|got\\s+it|skip|close|✕|×)\\s*$/i.test((b.textContent || '').trim())
           ) ||
           visibleDialog.querySelector('button[aria-label*="close" i], [class*="close" i]');
         if (actionBtn && clickClickable(actionBtn)) {
-          logStep('Auto-Dismissed Overlay Modal -> ' + ((actionBtn.textContent || 'Close').trim().slice(0, 20)));
+          logStep('Auto-Dismissed Overlay Modal -> ' + ((actionBtn.textContent || '×').trim().slice(0, 20)));
           await sleep(600);
           return true;
         }
@@ -1385,15 +1476,15 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return hasUploadOrTabs || hasSkuOrMrp;
   };
 
-  // Mode A: Attach Multi-Row Bulk Workbook (.xlsx) STRICTLY into Flipkart's real Bulk Spreadsheet input (NEVER "Upload Front View" image input!)
+  // Mode A: Attach Multi-Row Bulk Workbook (.xlsx / .csv) STRICTLY into Flipkart's real Bulk Spreadsheet dropzone (NEVER "Upload Front View" image input!)
   const tryUploadBulkWorkbookFile = async () => {
     if (d.bulkMode !== 'bulk_sheet' || !d.bulkFileBase64 || typeof DataTransfer === 'undefined') return false;
-    // CRITICAL GUARD: NEVER inject an Excel file on "Select Vertical For Your Product" (prevents invalid JPG/PNG error & fake Sent to QC!)
+    // CRITICAL GUARD: NEVER inject an Excel/CSV file on "Select Vertical For Your Product" (prevents invalid JPG/PNG error!)
     if (isOnSelectVerticalScreen()) return false;
 
     const pageTxt = (document.body?.innerText || '').toLowerCase();
     const isBulkUploadSurface =
-      /upload\\s+bulk|upload\\s+catalog|upload\\s+file|upload\\s+template|upload\\s+excel|bulk\\s+listing|download\\s+template/i.test(pageTxt) &&
+      /upload\\s+bulk|upload\\s+catalog|upload\\s+file|upload\\s+template|upload\\s+excel|upload\\s+sheet|drag\\s+and\\s+drop.*(?:xls|csv|file|sheet)|bulk\\s+listing|download\\s+template/i.test(pageTxt) &&
       !/select\\s+vertical\\s+for\\s+your\\s+product|upload\\s+front\\s+view/i.test(pageTxt);
     if (!isBulkUploadSurface) return false;
 
@@ -1402,12 +1493,14 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       if (fi.id === 'upload-image') return false;
       const acc = (fi.getAttribute('accept') || '').toLowerCase();
       if (acc.includes('image') || acc.includes('jpg') || acc.includes('jpeg') || acc.includes('png')) return false;
+      const ctx = ((fi.closest('section, form, div')?.textContent) || '').toLowerCase();
+      if (ctx.includes('upload front view') || ctx.includes('select vertical')) return false;
       return acc.includes('xls') || acc.includes('csv') || acc.includes('sheet') || acc.includes('spreadsheet') || acc === '' || acc === '*/*';
     });
     if (!bulkInput) return false;
 
     try {
-      logStep('Mode A Bulk: Attaching ' + d.bulkFileName + ' (' + d.batchTotal + ' rows) to Flipkart Bulk Upload...');
+      logStep('Mode A Bulk: Injecting ' + d.bulkFileName + ' (' + d.batchTotal + ' rows) into Flipkart Bulk Upload Dropzone...');
       const bin = atob(d.bulkFileBase64);
       const arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
@@ -1415,16 +1508,29 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       const dt = new DataTransfer();
       dt.items.add(file);
       bulkInput.files = dt.files;
-      bulkInput.dispatchEvent(new Event('change', { bubbles: true }));
       bulkInput.dispatchEvent(new Event('input', { bubbles: true }));
+      bulkInput.dispatchEvent(new Event('change', { bubbles: true }));
+
+      // Also dispatch synthetic Drop event on nearest dropzone container for React dropzone compatibility
+      const dropzone = bulkInput.closest('[class*="drop" i], [class*="upload" i], [role="button"], form, section') || bulkInput.parentElement;
+      if (dropzone && typeof DragEvent !== 'undefined') {
+        try {
+          dropzone.dispatchEvent(new DragEvent('dragenter', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          dropzone.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: dt }));
+          dropzone.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+        } catch (_) {}
+      }
       await sleep(1200);
 
       // Click ONLY an explicit Bulk Upload/Submit button — NEVER "Upload Front View"!
-      const submitBtn = findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|upload\\s+catalog|submit\\s+bulk|upload\\s+sheet)\\s*$/i, 'button, [role="button"]');
+      const submitBtn = findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|upload\\s+catalog|submit\\s+bulk|upload\\s+sheet|submit|upload)\\s*$/i, 'button, [role="button"]');
       let confirmedUpload = false;
-      if (submitBtn) {
-        clickClickable(submitBtn);
-        confirmedUpload = await waitForRealQcConfirmation(6500);
+      if (submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {
+        const sTxt = (submitBtn.textContent || '').toLowerCase();
+        if (!sTxt.includes('front view') && !sTxt.includes('image')) {
+          clickClickable(submitBtn);
+          confirmedUpload = await waitForRealQcConfirmation(6500);
+        }
       }
       if (confirmedUpload) {
         logStep('Bulk Catalog Uploaded ✅ (' + d.batchTotal + ' rows confirmed by Flipkart)');
@@ -1432,7 +1538,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
           window.FlipkartPortalBridge.onAutoFillProgress(d.batchTotal, 4, d.sku || '', 'Bulk File Uploaded (' + d.batchTotal + ' rows)', 0, true);
         }
       } else {
-        logStep('Bulk File Attached (' + d.bulkFileName + ') — Review & confirm upload on Flipkart');
+        logStep('Bulk File Attached (' + d.bulkFileName + ') — Waiting for Flipkart confirmation');
       }
       return true;
     } catch (_) {
@@ -1445,7 +1551,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     const doneSteps = {
       clickedAddNew: false,
       clickedModeChoice: false,
-      selectedVerticalCard: false,
+      selectedVerticalCardAt: 0,
       searchedVertical: false,
       clickedSelectBrand: false,
       checkedBrand: false,
@@ -1454,9 +1560,10 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     };
 
     const startTime = Date.now();
-    while (Date.now() - startTime < 120000) {
+    // Stay active across modal dismissal, vertical selection, brand check & bulk sheet upload (never quit early!)
+    while (Date.now() - startTime < 600000) {
       await waitIfPaused();
-      // ALWAYS dismiss "A new way to add your variants!" ("Continue") & Tutorial ("✕") modals FIRST!
+      // ALWAYS dismiss "List listings in bulk with 3 steps" (× / Next -> Done), "A new way to add your variants!" ("Continue") & Tutorial ("✕") modals FIRST!
       if (await dismissKnownFlipkartModals()) {
         continue;
       }
@@ -1492,11 +1599,17 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       }
 
       // 1. After Brand Verified ("You can start selling under this brand"):
-      //    Click "Create New Listing" (Single/Variant) OR "Upload Bulk File" / "Download Template" (Bulk)
+      //    Click "Create New Listing" / "Continue" (Single/Variant) OR "Upload Bulk File" / "Create New Listing" / "Continue" / "Download Template" (Bulk)
       if (!doneSteps.clickedCreateNew) {
+        const onBrandVerifiedScreen =
+          doneSteps.checkedBrand ||
+          /you\\s+can\\s+start\\s+selling|brand\\s+is\\s+eligible|create\\s+new\\s+listing|enter\\s+brand\\s+name|select\\s+brand/i.test(liveText);
+
         if (d.bulkMode === 'bulk_sheet') {
-          const bulkProceedBtn = findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|create\\s+new\\s+listing|download\\s+template)\\s*$/i, 'button, a, span, div[role="button"]');
-          if (bulkProceedBtn && !bulkProceedBtn.disabled) {
+          const bulkProceedBtn =
+            findVisibleByRegex(/^\\s*(upload\\s+bulk\\s+file|upload\\s+file|create\\s+new\\s+listing|download\\s+template)\\s*$/i, 'button, a, span, div[role="button"]') ||
+            (onBrandVerifiedScreen ? findVisibleByRegex(/^\\s*continue\\s*$/i, 'button, a, span, div[role="button"]') : null);
+          if (bulkProceedBtn && !bulkProceedBtn.disabled && bulkProceedBtn.getAttribute('aria-disabled') !== 'true') {
             logStep('Nav 5/5 (Bulk): Clicking "' + (bulkProceedBtn.textContent || '').trim() + '"...');
             if (clickClickable(bulkProceedBtn)) {
               doneSteps.clickedCreateNew = true;
@@ -1505,9 +1618,11 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
             }
           }
         } else {
-          const createBtn = findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]');
-          if (createBtn && !createBtn.disabled) {
-            logStep('Nav 5/5: Brand Verified — Clicking "Create New Listing"...');
+          const createBtn =
+            findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]') ||
+            (onBrandVerifiedScreen ? findVisibleByRegex(/^\\s*continue\\s*$/i, 'button, a, span, div[role="button"]') : null);
+          if (createBtn && !createBtn.disabled && createBtn.getAttribute('aria-disabled') !== 'true') {
+            logStep('Nav 5/5: Brand Verified — Clicking "' + (createBtn.textContent || 'Create New Listing').trim() + '"...');
             if (clickClickable(createBtn)) {
               doneSteps.clickedCreateNew = true;
               await sleep(1400);
@@ -1542,7 +1657,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 3. Bottom-Right Blue "Select Brand" button (wait until enabled after Vertical card is clicked!)
+      // 3. Bottom-Right Blue "Select Brand" button (click immediately once enabled after clicking a Vertical card!)
       if (!doneSteps.clickedSelectBrand) {
         const selectBrandBtn = findVisibleByRegex(/^\\s*select\\s+brand\\s*$/i, 'button, a, span, div[role="button"]');
         if (selectBrandBtn && !selectBrandBtn.disabled && selectBrandBtn.getAttribute('aria-disabled') !== 'true') {
@@ -1552,7 +1667,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
             logStep('Nav 3/5: Vertical Selected — Clicking Blue "Select Brand"...');
             if (clickClickable(selectBrandBtn)) {
               doneSteps.clickedSelectBrand = true;
-              await sleep(1000);
+              await sleep(1100);
               continue;
             }
           }
@@ -1560,35 +1675,71 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       }
 
       // 4. "Select Vertical For Your Product" Screen:
-      //    Priority 1: Click matching vertical card under "Your Verticals" (e.g. Toners, Lubricants, Ayurvedic)
-      //    Priority 2: Type into right-hand search input ("Enter Product Name, Brand, Flipkart URL here")
-      //    NEVER touch "Upload Front View"!
-      if (isOnSelectVerticalScreen() && !doneSteps.selectedVerticalCard) {
-        const queryTokens = (
-          (d.verticalQuery || '') + ' ' + (d.category || '') + ' ' + (d.title || '')
-        ).toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3 && !/^(the|and|for|with|pack|general|marketplace|catalog)$/.test(w));
+      //    STRICT RULE: NEVER touch "Upload Front View" (causes invalid image format error)!
+      //    Priority 1: Click matching vertical card DIRECTLY under "Your Verticals" (e.g. Toners, Lubricants, Ayurvedic)
+      //    Priority 2: Type into right-hand search input ("Enter Product Name, Brand, Flipkart URL here") ONLY if no Your Verticals card exists
+      const verticalRetryReady = !doneSteps.selectedVerticalCardAt || (Date.now() - doneSteps.selectedVerticalCardAt > 3000 && !doneSteps.clickedSelectBrand);
+      if (isOnSelectVerticalScreen() && verticalRetryReady) {
+        const rawQuery = ((d.verticalQuery || '') + ' ' + (d.category || '') + ' ' + (d.title || '')).toLowerCase();
+        const queryTokens = rawQuery
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 3 && !/^(the|and|for|with|pack|general|marketplace|catalog|new|best|premium|pro)$/.test(w));
 
-        // Priority 1: Scan clickable vertical cards under "Your Verticals" / category list
-        const allCards = Array.from(document.querySelectorAll('div, li, button, a, span')).filter((el) => {
+        // Smart vertical synonym boosts for common Flipkart seller verticals (Toners, Lubricants, Ayurvedic, etc.)
+        const boostWords = [];
+        if (/toner|mist|serum|face|skin|rose|cleanser|glow/.test(rawQuery)) boostWords.push('toner', 'toners', 'skin');
+        if (/lubricant|gel|glide|intimate|massage|lube/.test(rawQuery)) boostWords.push('lubricant', 'lubricants');
+        if (/ayurved|herbal|oil|booster|capsule|churna|tablet|wellness|kesar|shilajit|ashwagandha|stamina|vitality|hair\\s*oil|body\\s*oil/.test(rawQuery)) {
+          boostWords.push('ayurvedic', 'ayurveda', 'herbal', 'oil', 'lubricants');
+        }
+
+        const isExcludedCardText = (tl) =>
+          /select\\s+vertical|your\\s+verticals|upload\\s+front\\s+view|enter\\s+product\\s+name|select\\s+brand|search|add\\s+listing|add\\s+single|add\\s+bulk|how\\s+to|back|cancel|next|continue|home|all\\s+listings|invalid\\s+format|jpg|png|3\\s+steps|listings\\s+in\\s+bulk|browse\\s+verticals|recently\\s+used/i.test(tl);
+
+        // Locate "Your Verticals" heading and inspect cards visually under it first
+        const yourVertHeading = findVisibleByRegex(/^\\s*your\\s+verticals\\s*$/i, 'h1, h2, h3, h4, h5, div, span, p, label');
+        const headingRect = yourVertHeading ? yourVertHeading.getBoundingClientRect() : null;
+        const yourVertScope = yourVertHeading
+          ? (yourVertHeading.closest('section, [class*="vertical" i], [class*="card" i], [class*="panel" i]') || yourVertHeading.parentElement || document)
+          : document;
+
+        const collectCards = (root) => Array.from(root.querySelectorAll('div, li, button, a, span, p')).filter((el) => {
           if (!isVisible(el) || el.children.length > 5) return false;
+          if (el.closest('input, textarea, select')) return false;
           const t = (el.textContent || '').replace(/\\s+/g, ' ').trim();
-          if (t.length < 3 || t.length > 65) return false;
+          if (t.length < 3 || t.length > 55) return false;
           const tl = t.toLowerCase();
-          if (/select\\s+vertical|your\\s+verticals|upload\\s+front\\s+view|enter\\s+product\\s+name|select\\s+brand|search|add\\s+listing|add\\s+single|add\\s+bulk|how\\s+to|back|cancel|next|continue|home|all\\s+listings/.test(tl)) {
-            return false;
-          }
+          if (isExcludedCardText(tl)) return false;
           const rect = el.getBoundingClientRect();
-          return rect.top > 110 && rect.width >= 55 && rect.height >= 24 && rect.height <= 160;
+          if (rect.top < 110 || rect.width < 48 || rect.height < 20 || rect.height > 150) return false;
+          // Exclude anything inside the "Upload Front View" panel
+          const parentTxt = ((el.closest('section, [class*="upload" i], [class*="front" i]')?.textContent) || '').toLowerCase();
+          if (parentTxt.includes('upload front view')) return false;
+          return true;
         });
+
+        let yourVerticalCards = collectCards(yourVertScope);
+        if (headingRect) {
+          const underHeading = collectCards(document).filter((el) => {
+            const r = el.getBoundingClientRect();
+            return r.top >= headingRect.bottom - 6 && r.top <= headingRect.bottom + 360 && r.left >= Math.max(0, headingRect.left - 40) && r.left <= headingRect.right + 420;
+          });
+          if (underHeading.length > yourVerticalCards.length) yourVerticalCards = underHeading;
+        }
+        const allCards = yourVerticalCards.length > 0 ? yourVerticalCards : collectCards(document);
 
         let bestCard = null;
         let bestScore = 0;
         for (const card of allCards) {
-          const tl = (card.textContent || '').toLowerCase();
+          const tl = (card.textContent || '').replace(/\\s+/g, ' ').trim().toLowerCase();
           let score = 0;
           for (const tok of queryTokens) {
-            if (tl === tok) score += 10;
-            else if (tl.includes(tok) || tok.includes(tl.trim())) score += 4;
+            if (tl === tok) score += 12;
+            else if (tl.includes(tok) || tok.includes(tl)) score += 5;
+          }
+          for (const bw of boostWords) {
+            if (tl === bw) score += 10;
+            else if (tl.includes(bw) || bw.includes(tl)) score += 6;
           }
           if (score > bestScore) {
             bestScore = score;
@@ -1596,17 +1747,26 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
           }
         }
 
-        if (bestCard && bestScore >= 4) {
-          logStep('Nav 3/5: Clicking Matching Vertical "' + (bestCard.textContent || '').trim().slice(0, 32) + '"...');
-          if (clickClickable(bestCard)) {
-            doneSteps.selectedVerticalCard = true;
-            // Wait 800ms for bottom-right blue "Select Brand" button to enable!
-            await sleep(800);
+        // Priority 1A: Click exact/synonym-matched vertical card directly under "Your Verticals"
+        // Priority 1B: If "Your Verticals" cards are visible (e.g. Toners, Lubricants, Ayurvedic), click the first vertical card directly!
+        const targetVerticalCard =
+          (bestCard && bestScore > 0)
+            ? bestCard
+            : (yourVerticalCards.length > 0 ? yourVerticalCards[0] : null);
+
+        if (targetVerticalCard) {
+          // Prefer clicking the closest interactive card wrapper if the match is an inner label
+          const clickableCard = targetVerticalCard.closest('button, a, li, [role="button"], [tabindex], [class*="vertical" i], [class*="card" i]') || targetVerticalCard;
+          const labelTxt = (targetVerticalCard.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 32);
+          logStep('Nav 3/5: Clicking Vertical Card "' + labelTxt + '" under Your Verticals...');
+          if (clickClickable(clickableCard)) {
+            doneSteps.selectedVerticalCardAt = Date.now();
+            await sleep(850);
             continue;
           }
         }
 
-        // Priority 2: Type into right-hand search box ("Enter Product Name, Brand, Flipkart URL here")
+        // Priority 2: Type into right-hand search box ONLY when no Your Verticals card was clickable
         if (!doneSteps.searchedVertical) {
           const searchBox =
             document.querySelector('input[placeholder*="Enter Product Name" i]') ||
@@ -1628,16 +1788,16 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
           }
         }
 
-        // Fallback if searched or "Your Verticals" has a clear first selectable vertical card
-        if (doneSteps.searchedVertical || liveText.includes('your verticals')) {
+        // Fallback after search results render
+        if (doneSteps.searchedVertical && allCards.length > 0) {
           const fallbackCard = allCards.find((c) => {
             const r = c.getBoundingClientRect();
-            return r.width >= 70 && r.height >= 28 && !/upload|image|jpg|png|invalid|format|error/i.test(c.textContent || '');
+            return r.width >= 60 && r.height >= 24 && !/upload|image|jpg|png|invalid|format|error/i.test(c.textContent || '');
           });
           if (fallbackCard && clickClickable(fallbackCard)) {
             logStep('Nav 3/5: Selecting Vertical Card "' + (fallbackCard.textContent || '').trim().slice(0, 32) + '"...');
-            doneSteps.selectedVerticalCard = true;
-            await sleep(800);
+            doneSteps.selectedVerticalCardAt = Date.now();
+            await sleep(850);
             continue;
           }
         }
@@ -1682,10 +1842,9 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      await sleep(850);
+      await sleep(750);
     }
 
-    logStep('Autopilot waiting on Flipkart screen — tap Back & Save or continue manually.');
     window.__alFiveTabEngineRunning = false;
   };
 

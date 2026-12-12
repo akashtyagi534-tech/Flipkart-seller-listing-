@@ -2,17 +2,22 @@ package com.autolister.pro.ai;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.app.DownloadManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
@@ -25,6 +30,8 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.JavascriptInterface;
+import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -35,6 +42,11 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.activity.ComponentActivity;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -43,6 +55,8 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
@@ -73,13 +87,15 @@ public class FlipkartPortalPlugin extends Plugin {
     private boolean autoReturnTriggered = false;
     private boolean desktopModeEnabled = true;
     private boolean autopilotPaused = false;
-    private String currentMode = "login";
+    private String currentMode = "browse";
     private String pendingAutoFillJson = "";
     private String pendingAutoFillScript = "";
     private String detectedStoreName = "";
     private String detectedCsrfToken = "";
     private String lastVisitedUrl = FLIPKART_ORIGIN;
     private Runnable loginPoller;
+    private ValueCallback<Uri[]> pendingFilePathCallback;
+    private ActivityResultLauncher<Intent> fileChooserLauncher;
 
     private int dp(Activity activity, int value) {
         return Math.round(TypedValue.applyDimension(
@@ -204,6 +220,20 @@ public class FlipkartPortalPlugin extends Plugin {
 
     private void closeDialogAndSync(boolean connected, String reason) {
         stopPolling();
+        if (pendingFilePathCallback != null) {
+            try {
+                pendingFilePathCallback.onReceiveValue(null);
+            } catch (Exception ignored) {
+            }
+            pendingFilePathCallback = null;
+        }
+        if (fileChooserLauncher != null) {
+            try {
+                fileChooserLauncher.unregister();
+            } catch (Exception ignored) {
+            }
+            fileChooserLauncher = null;
+        }
         JSObject payload = buildSessionPayload(connected, reason);
         notifyListeners("sessionCaptured", payload);
 
@@ -261,12 +291,9 @@ public class FlipkartPortalPlugin extends Plugin {
         view.evaluateJavascript(detectJs, null);
     }
 
-    // Real Flipkart 5-Tab Form Automation Injector (executes full DOM-verified JS 5-Tab engine ONLY — never touches Upload Front View!)
+    // Auto-clicker intentionally disabled: keep Flipkart Seller Hub WebView 100% responsive for direct manual Bulk .xlsx upload
     private void injectAutoFillPayloadWithObserver(WebView view, String payloadJson) {
-        if (view == null) return;
-        if (pendingAutoFillScript != null && !pendingAutoFillScript.isEmpty()) {
-            view.evaluateJavascript(pendingAutoFillScript, null);
-        }
+        // No synthetic clicks or overlays
     }
 
     private class PortalJsBridge {
@@ -285,13 +312,9 @@ public class FlipkartPortalPlugin extends Plugin {
                     detectedCsrfToken = extractCsrfFromCookies(combinedCookies);
                 }
 
-                if ("login".equals(currentMode) && !autoReturnTriggered && hasAuthenticatedFlipkartSession(lastVisitedUrl, combinedCookies)) {
-                    autoReturnTriggered = true;
-                    if (statusLabel != null) {
-                        statusLabel.setText("Flipkart Connected! Returning to Listing Studio...");
-                        statusLabel.setTextColor(Color.parseColor("#6EE7B7"));
-                    }
-                    mainHandler.postDelayed(() -> closeDialogAndSync(true, "auto_login_detected"), 1500);
+                if (statusLabel != null && hasAuthenticatedFlipkartSession(lastVisitedUrl, combinedCookies)) {
+                    statusLabel.setText("Flipkart Seller Hub · Ready for Upload");
+                    statusLabel.setTextColor(Color.parseColor("#6EE7B7"));
                 }
             });
         }
@@ -426,9 +449,9 @@ public class FlipkartPortalPlugin extends Plugin {
             int padV = dp(activity, 7);
             topBar.setPadding(padH, padV, padH, padV);
 
-            // Left: Prominent Green/Blue "← Back to App & Save Session" Button
+            // Left: Prominent Green/Blue "← Back to App" Button
             Button backSaveBtn = new Button(activity);
-            backSaveBtn.setText("← Back & Save");
+            backSaveBtn.setText("← Back to App");
             backSaveBtn.setAllCaps(false);
             backSaveBtn.setTextColor(Color.WHITE);
             backSaveBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
@@ -443,17 +466,13 @@ public class FlipkartPortalPlugin extends Plugin {
             backSaveBtn.setMinHeight(dp(activity, 34));
             backSaveBtn.setOnClickListener(v -> closeDialogAndSync(true, "manual_back_save"));
 
-            // Center: Live Status Indicator
+            // Center: Clean Seller Hub Title
             statusLabel = new TextView(activity);
-            statusLabel.setText(
-                    "autofill".equals(mode)
-                            ? ("Auto-Filling " + listingIndex + "/" + totalListings + "...")
-                            : "Log in, then tap Back"
-            );
+            statusLabel.setText("Flipkart Seller Hub");
             statusLabel.setTextColor(Color.parseColor("#E2E8F0"));
-            statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             statusLabel.setGravity(Gravity.CENTER);
-            statusLabel.setMaxLines(2);
+            statusLabel.setMaxLines(1);
             LinearLayout.LayoutParams statusParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             statusParams.setMargins(dp(activity, 4), 0, dp(activity, 4), 0);
             statusLabel.setLayoutParams(statusParams);
@@ -505,7 +524,7 @@ public class FlipkartPortalPlugin extends Plugin {
             closeBg.setCornerRadius(dp(activity, 8));
             closeBtn.setBackground(closeBg);
             closeBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(activity, 34), dp(activity, 34)));
-            closeBtn.setOnClickListener(v -> closeDialogAndSync(false, "manual_close"));
+            closeBtn.setOnClickListener(v -> closeDialogAndSync(true, "manual_close"));
 
             topBar.addView(backSaveBtn);
             topBar.addView(statusLabel);
@@ -520,7 +539,7 @@ public class FlipkartPortalPlugin extends Plugin {
             loadingBar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 3)));
             root.addView(loadingBar);
 
-            // WebView Container + Optional Floating Auto-Fill Progress Pill
+            // Clean Full-Screen WebView Container (ZERO blocking Autopilot overlays!)
             FrameLayout webContainer = new FrameLayout(activity);
             webContainer.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
@@ -543,12 +562,95 @@ public class FlipkartPortalPlugin extends Plugin {
 
             portalWebView.addJavascriptInterface(new PortalJsBridge(), "FlipkartPortalBridge");
 
+            // Register native Android file chooser so tapping "Upload File" in Flipkart Seller Hub picks FLIPKART_BULK_READY.xlsx cleanly
+            if (activity instanceof ComponentActivity) {
+                ComponentActivity compActivity = (ComponentActivity) activity;
+                fileChooserLauncher = compActivity.getActivityResultRegistry().register(
+                        "fk_file_chooser_" + System.currentTimeMillis(),
+                        new ActivityResultContracts.StartActivityForResult(),
+                        result -> {
+                            if (pendingFilePathCallback == null) return;
+                            Uri[] uris = null;
+                            if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
+                                Intent data = result.getData();
+                                if (data.getClipData() != null) {
+                                    int count = data.getClipData().getItemCount();
+                                    uris = new Uri[count];
+                                    for (int i = 0; i < count; i++) {
+                                        uris[i] = data.getClipData().getItemAt(i).getUri();
+                                    }
+                                } else if (data.getData() != null) {
+                                    uris = new Uri[]{data.getData()};
+                                }
+                            }
+                            pendingFilePathCallback.onReceiveValue(uris);
+                            pendingFilePathCallback = null;
+                        }
+                );
+            }
+
             portalWebView.setWebChromeClient(new WebChromeClient() {
                 @Override
                 public void onProgressChanged(WebView view, int newProgress) {
                     if (loadingBar != null) {
                         loadingBar.setVisibility(newProgress < 100 ? View.VISIBLE : View.GONE);
                     }
+                }
+
+                @Override
+                public boolean onShowFileChooser(
+                        WebView webView,
+                        ValueCallback<Uri[]> filePathCallback,
+                        FileChooserParams fileChooserParams
+                ) {
+                    if (pendingFilePathCallback != null) {
+                        pendingFilePathCallback.onReceiveValue(null);
+                    }
+                    pendingFilePathCallback = filePathCallback;
+                    if (fileChooserLauncher != null) {
+                        try {
+                            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                            intent.addCategory(Intent.CATEGORY_OPENABLE);
+                            intent.setType("*/*");
+                            intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    "application/vnd.ms-excel",
+                                    "text/csv",
+                                    "image/*",
+                                    "*/*"
+                            });
+                            fileChooserLauncher.launch(intent);
+                            return true;
+                        } catch (Exception e) {
+                            pendingFilePathCallback = null;
+                            return false;
+                        }
+                    }
+                    pendingFilePathCallback = null;
+                    return false;
+                }
+            });
+
+            // Allow downloading Flipkart's blank .xls / .xlsx template directly into the phone's Downloads folder
+            portalWebView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+                try {
+                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                    DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                    String cookies = CookieManager.getInstance().getCookie(url);
+                    if (cookies != null && !cookies.isEmpty()) {
+                        req.addRequestHeader("Cookie", cookies);
+                    }
+                    req.addRequestHeader("User-Agent", desktopModeEnabled ? DESKTOP_CHROME_UA : userAgent);
+                    req.setTitle(fileName);
+                    req.setDescription("Downloading Flipkart Seller Hub template...");
+                    req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                    DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                    if (dm != null) {
+                        dm.enqueue(req);
+                        Toast.makeText(activity, "Downloading " + fileName + " to Downloads...", Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Exception ignored) {
                 }
             });
 
@@ -568,9 +670,6 @@ public class FlipkartPortalPlugin extends Plugin {
                     super.doUpdateVisitedHistory(view, url, isReload);
                     if (url != null) lastVisitedUrl = url;
                     injectDesktopViewportAndTelemetry(view);
-                    if ("autofill".equals(currentMode) && (!pendingAutoFillScript.isEmpty() || !pendingAutoFillJson.isEmpty())) {
-                        injectAutoFillPayloadWithObserver(view, pendingAutoFillJson);
-                    }
                 }
 
                 @Override
@@ -580,72 +679,10 @@ public class FlipkartPortalPlugin extends Plugin {
                     if (loadingBar != null) loadingBar.setVisibility(View.GONE);
                     CookieManager.getInstance().flush();
                     injectDesktopViewportAndTelemetry(view);
-
-                    if ("autofill".equals(currentMode) && (!pendingAutoFillScript.isEmpty() || !pendingAutoFillJson.isEmpty())) {
-                        mainHandler.postDelayed(() -> injectAutoFillPayloadWithObserver(view, pendingAutoFillJson), 600);
-                    }
                 }
             });
 
             webContainer.addView(portalWebView);
-
-            // Floating Auto-Fill Progress + Emergency Pause Pill Container (Bottom-Left — zero header overlap)
-            LinearLayout floatingOverlayRow = new LinearLayout(activity);
-            floatingOverlayRow.setOrientation(LinearLayout.HORIZONTAL);
-            floatingOverlayRow.setGravity(Gravity.CENTER_VERTICAL);
-            FrameLayout.LayoutParams overlayRowParams = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            overlayRowParams.gravity = Gravity.BOTTOM | Gravity.START;
-            overlayRowParams.leftMargin = dp(activity, 12);
-            overlayRowParams.bottomMargin = dp(activity, 22);
-            floatingOverlayRow.setLayoutParams(overlayRowParams);
-
-            autoFillPill = new TextView(activity);
-            autoFillPill.setText("Autopilot " + listingIndex + "/" + totalListings + "...");
-            autoFillPill.setTextColor(Color.WHITE);
-            autoFillPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            autoFillPill.setTypeface(Typeface.DEFAULT_BOLD);
-            GradientDrawable pillBg = new GradientDrawable();
-            pillBg.setColor(Color.parseColor("#4F46E5"));
-            pillBg.setCornerRadius(dp(activity, 20));
-            pillBg.setStroke(dp(activity, 1), Color.parseColor("#A5B4FC"));
-            autoFillPill.setBackground(pillBg);
-            autoFillPill.setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7));
-            autoFillPill.setVisibility("autofill".equals(mode) ? View.VISIBLE : View.GONE);
-            floatingOverlayRow.addView(autoFillPill);
-
-            // Floating Emergency Stop / Pause Autopilot Pill
-            autopilotPaused = false;
-            pauseAutopilotBtn = new Button(activity);
-            pauseAutopilotBtn.setAllCaps(false);
-            pauseAutopilotBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-            pauseAutopilotBtn.setTypeface(Typeface.DEFAULT_BOLD);
-            pauseAutopilotBtn.setPadding(dp(activity, 12), dp(activity, 5), dp(activity, 12), dp(activity, 5));
-            pauseAutopilotBtn.setMinHeight(dp(activity, 32));
-            LinearLayout.LayoutParams pauseParams = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 32)
-            );
-            pauseParams.setMargins(dp(activity, 6), 0, 0, 0);
-            pauseAutopilotBtn.setLayoutParams(pauseParams);
-            updatePausePillStyle(activity);
-            pauseAutopilotBtn.setVisibility("autofill".equals(mode) ? View.VISIBLE : View.GONE);
-            pauseAutopilotBtn.setOnClickListener(v -> {
-                autopilotPaused = !autopilotPaused;
-                updatePausePillStyle(activity);
-                syncPauseStateToWebView();
-                if (statusLabel != null) {
-                    statusLabel.setText(autopilotPaused ? "⏸ Autopilot Paused by User" : "▶ Autopilot Resumed...");
-                    statusLabel.setTextColor(Color.parseColor(autopilotPaused ? "#FDE68A" : "#A7F3D0"));
-                }
-                JSObject evt = new JSObject();
-                evt.put("paused", autopilotPaused);
-                notifyListeners("autopilotPauseToggled", evt);
-            });
-            floatingOverlayRow.addView(pauseAutopilotBtn);
-
-            webContainer.addView(floatingOverlayRow);
-
             root.addView(webContainer);
             portalDialog.setContentView(root);
 
@@ -665,21 +702,9 @@ public class FlipkartPortalPlugin extends Plugin {
             portalDialog.show();
             portalWebView.loadUrl(targetUrl);
 
-            // Continuous lightweight login & cookie monitor (every 1.5s)
-            loginPoller = new Runnable() {
-                @Override
-                public void run() {
-                    if (portalDialog != null && portalDialog.isShowing() && portalWebView != null && !autoReturnTriggered) {
-                        injectDesktopViewportAndTelemetry(portalWebView);
-                        mainHandler.postDelayed(this, 1500);
-                    }
-                }
-            };
-            mainHandler.postDelayed(loginPoller, 1800);
-
             JSObject ok = new JSObject();
             ok.put("opened", true);
-            ok.put("mode", mode);
+            ok.put("mode", "browse");
             ok.put("desktopMode", desktopModeEnabled);
             call.resolve(ok);
         });
@@ -1073,6 +1098,97 @@ public class FlipkartPortalPlugin extends Plugin {
         res.put("status", levelLabel);
         res.put("shouldCoolDown", shouldCoolDown);
         call.resolve(res);
+    }
+
+    @PluginMethod
+    public void saveFileToDownloads(PluginCall call) {
+        final String fileName = call.getString("fileName", "FLIPKART_BULK_READY.xlsx");
+        final String base64 = call.getString("base64", "");
+        final String mimeType = call.getString(
+                "mimeType",
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        final boolean shareAfterSave = call.getBoolean("shareAfterSave", false);
+
+        if (base64 == null || base64.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("saved", false);
+            res.put("reason", "Empty file payload");
+            call.resolve(res);
+            return;
+        }
+
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject res = new JSObject();
+            res.put("saved", false);
+            res.put("reason", "Context unavailable");
+            call.resolve(res);
+            return;
+        }
+
+        new Thread(() -> {
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                Uri savedUri = null;
+                String displayPath = "Downloads/" + fileName;
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                    savedUri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (savedUri != null) {
+                        try (OutputStream os = ctx.getContentResolver().openOutputStream(savedUri)) {
+                            if (os != null) {
+                                os.write(bytes);
+                                os.flush();
+                            }
+                        }
+                    }
+                } else {
+                    File downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (downloadsDir != null && !downloadsDir.exists()) {
+                        downloadsDir.mkdirs();
+                    }
+                    File outFile = new File(downloadsDir, fileName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    displayPath = outFile.getAbsolutePath();
+                    savedUri = Uri.fromFile(outFile);
+                }
+
+                if (shareAfterSave && savedUri != null) {
+                    final Uri shareTarget = savedUri;
+                    mainHandler.post(() -> {
+                        try {
+                            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+                            shareIntent.setType(mimeType);
+                            shareIntent.putExtra(Intent.EXTRA_STREAM, shareTarget);
+                            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            Activity act = getActivity();
+                            if (act != null) {
+                                act.startActivity(Intent.createChooser(shareIntent, "Share " + fileName));
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    });
+                }
+
+                JSObject res = new JSObject();
+                res.put("saved", true);
+                res.put("path", displayPath);
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject res = new JSObject();
+                res.put("saved", false);
+                res.put("reason", e.getMessage());
+                call.resolve(res);
+            }
+        }).start();
     }
 
     @PluginMethod

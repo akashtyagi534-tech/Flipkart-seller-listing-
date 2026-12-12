@@ -94,6 +94,37 @@ export function matchFastFlipkartRule(
 
   const fullScreenText = nodes.map(normLabel).join(' | ');
 
+  // 0. HIGHEST PRIORITY: Auto-Dismiss "List listings in bulk with 3 steps" walkthrough modal ->
+  //    Tap top-right × close button immediately OR step through bottom-right blue Next -> Next -> Done!
+  if (/listings?\s+in\s+bulk\s+with\s+3\s+steps|list\s+listings?\s+in\s+bulk|in\s+bulk\s+with\s+3\s+steps|step\s+[123]\s+of\s+3/i.test(fullScreenText)) {
+    const closeX =
+      findNodeMatching(nodes, /^(✕|×|✖|x|close|dismiss|skip)$/i, { clickablePreferred: true }) ||
+      nodes
+        .filter((n) => n.clickable && n.cy < 560 && n.cx > 450 && normLabel(n).length <= 10)
+        .sort((a, b) => b.cx - a.cx)[0];
+    if (closeX) {
+      return {
+        action: 'TAP',
+        targetText: closeX.text || 'Close 3-Steps Modal (×)',
+        boundsCenter: [closeX.cx, closeX.cy],
+        source: 'fast-rule',
+        reason: 'Auto-closing "List listings in bulk with 3 steps" modal (×)',
+      };
+    }
+    const nextOrDoneBtn = findNodeMatching(nodes, /^(done|finish|got\s+it|next|continue|skip|ok)$/i, {
+      clickablePreferred: true,
+    });
+    if (nextOrDoneBtn) {
+      return {
+        action: 'TAP',
+        targetText: nextOrDoneBtn.text || 'Next',
+        boundsCenter: [nextOrDoneBtn.cx, nextOrDoneBtn.cy],
+        source: 'fast-rule',
+        reason: `Stepping through "List listings in bulk with 3 steps" modal -> "${nextOrDoneBtn.text || 'Next'}"`,
+      };
+    }
+  }
+
   // 0A. Auto-Dismiss Video-Verified Modal #1: "A new way to add your variants!" -> immediately tap blue "Continue" BEFORE any tab/form action!
   if (/a\s+new\s+way\s+to\s+add\s+your\s+variants|new\s+way\s+to\s+add.*variant/i.test(fullScreenText)) {
     const continueBtn = findNodeMatching(nodes, /^(continue|got\s+it|ok,?\s*got\s+it|okay)$/i, { clickablePreferred: true });
@@ -108,10 +139,10 @@ export function matchFastFlipkartRule(
     }
   }
 
-  // 0B. Auto-Dismiss Video-Verified Modal #2: "How to Create a Single Listing" YouTube/Tutorial Modal -> tap top-right X or Continue
+  // 0B. Auto-Dismiss Video-Verified Modal #2: "How to Create a Single Listing" YouTube/Tutorial Modal -> tap top-right X or Next/Done/Continue
   if (/how\s+to\s+create\s+a\s+single\s+listing|watch\s+video|quick\s+guide|tutorial/i.test(fullScreenText)) {
     const closeBtn =
-      findNodeMatching(nodes, /^(✕|×|x|close|dismiss|skip|continue|got\s+it)$/i, { clickablePreferred: true }) ||
+      findNodeMatching(nodes, /^(✕|×|✖|x|close|dismiss|skip|done|next|continue|got\s+it)$/i, { clickablePreferred: true }) ||
       nodes
         .filter((n) => n.clickable && n.cy < 500 && n.cx > 450 && normLabel(n).length <= 12)
         .sort((a, b) => b.cx - a.cx)[0];
@@ -121,7 +152,7 @@ export function matchFastFlipkartRule(
         targetText: closeBtn.text || 'Close Tutorial Modal (✕)',
         boundsCenter: [closeBtn.cx, closeBtn.cy],
         source: 'fast-rule',
-        reason: 'Auto-dismissing Flipkart tutorial modal (✕ / Continue)',
+        reason: 'Auto-dismissing Flipkart tutorial modal (✕ / Next / Continue)',
       };
     }
   }
@@ -136,11 +167,14 @@ export function matchFastFlipkartRule(
     };
   }
 
-  // 1. After Brand Verification: "Create New Listing" (Single/Variant) OR "Upload Bulk File" / "Download Template" (Bulk)
+  // 1. After Brand Verification: "Create New Listing" / "Continue" (Single/Variant) OR "Upload Bulk File" / "Create New Listing" / "Continue" / "Download Template" (Bulk)
+  const onBrandVerifiedScreen = /you\s+can\s+start\s+selling|brand\s+is\s+eligible|brand\s+verified|select\s+brand/i.test(fullScreenText);
   if (ctx.mode === 'bulk_sheet') {
-    const bulkProceedBtn = findNodeMatching(nodes, /^(upload\s+bulk\s+file|upload\s+file|download\s+template|create\s+new\s+listing)$/i, {
-      clickablePreferred: true,
-    });
+    const bulkProceedBtn =
+      findNodeMatching(nodes, /^(upload\s+bulk\s+file|upload\s+file|download\s+template|create\s+new\s+listing)$/i, {
+        clickablePreferred: true,
+      }) ||
+      (onBrandVerifiedScreen ? findNodeMatching(nodes, /^continue$/i, { clickablePreferred: true }) : null);
     if (bulkProceedBtn) {
       return {
         action: 'TAP',
@@ -152,7 +186,9 @@ export function matchFastFlipkartRule(
       };
     }
   } else {
-    const createNewBtn = findNodeMatching(nodes, /^create\s+new\s+listing$/i, { clickablePreferred: true });
+    const createNewBtn =
+      findNodeMatching(nodes, /^create\s+new\s+listing$/i, { clickablePreferred: true }) ||
+      (onBrandVerifiedScreen ? findNodeMatching(nodes, /^continue$/i, { clickablePreferred: true }) : null);
     if (createNewBtn) {
       return {
         action: 'TAP',
@@ -160,7 +196,7 @@ export function matchFastFlipkartRule(
         boundsCenter: [createNewBtn.cx, createNewBtn.cy],
         nextGoal: 'UPLOAD_4_IMAGES',
         source: 'fast-rule',
-        reason: 'Brand verified — Tapping blue "Create New Listing"',
+        reason: `Brand verified — Tapping "${createNewBtn.text || 'Create New Listing'}"`,
       };
     }
   }
@@ -194,35 +230,65 @@ export function matchFastFlipkartRule(
     };
   }
 
-  // 3. "Select Vertical For Your Product" Screen -> Prioritize "Your Verticals" cards or right-hand search box, then "Select Brand"
-  //    NEVER tap "Upload Front View" on this screen!
+  // 3. "Select Vertical For Your Product" Screen -> Click matching vertical card directly under "Your Verticals", then "Select Brand"
+  //    STRICT RULE: NEVER tap "Upload Front View" on this screen!
   const onSelectVertical = /select\s+vertical\s+for\s+your\s+product|your\s+verticals|enter\s+product\s+name,\s*brand,\s*flipkart\s+url/i.test(fullScreenText);
   if (onSelectVertical) {
-    // 3A. If a matching vertical card under "Your Verticals" is visible, tap it (or if Select Brand is already ready, tap Select Brand)
     const selectBrandBtn = findNodeMatching(nodes, /^select\s+brand$/i, { clickablePreferred: true });
-    const qTokens = `${ctx.verticalQuery || ''} ${ctx.title || ''}`
-      .toLowerCase()
+    const rawQ = `${ctx.verticalQuery || ''} ${ctx.title || ''}`.toLowerCase();
+    const qTokens = rawQ
       .split(/[^a-z0-9]+/)
-      .filter((w) => w.length >= 3 && !/^(the|and|for|with|pack|general|marketplace|catalog)$/.test(w));
+      .filter((w) => w.length >= 3 && !/^(the|and|for|with|pack|general|marketplace|catalog|new|best|premium|pro)$/.test(w));
 
-    const matchingVerticalCard = nodes.find((n) => {
-      if (!n.clickable || n.editable) return false;
+    const boostWords: string[] = [];
+    if (/toner|mist|serum|face|skin|rose|cleanser|glow/.test(rawQ)) boostWords.push('toner', 'toners', 'skin');
+    if (/lubricant|gel|glide|intimate|massage|lube/.test(rawQ)) boostWords.push('lubricant', 'lubricants');
+    if (/ayurved|herbal|oil|booster|capsule|churna|tablet|wellness|kesar|shilajit|ashwagandha|stamina|vitality/.test(rawQ)) {
+      boostWords.push('ayurvedic', 'ayurveda', 'herbal', 'oil', 'lubricants');
+    }
+
+    const yourVertHeader = findNodeMatching(nodes, /^your\s+verticals$/i);
+    const candidateVerticalCards = nodes.filter((n) => {
+      if (n.editable) return false;
       const lbl = normLabel(n);
       if (!lbl || lbl.length < 3 || lbl.length > 55) return false;
-      if (/select\s+vertical|your\s+verticals|upload\s+front\s+view|enter\s+product\s+name|select\s+brand|search|add\s+listing|back|cancel|continue/.test(lbl)) {
+      if (/select\s+vertical|your\s+verticals|upload\s+front\s+view|enter\s+product\s+name|select\s+brand|search|add\s+listing|back|cancel|continue|next|done|3\s+steps|invalid\s+format|jpg|png/.test(lbl)) {
         return false;
       }
-      return qTokens.some((tok) => lbl.includes(tok) || tok.includes(lbl));
+      if (yourVertHeader) {
+        return n.cy >= yourVertHeader.cy + 10 && n.cy <= yourVertHeader.cy + 420;
+      }
+      return n.clickable;
     });
 
-    if (matchingVerticalCard && ctx.goal !== 'CHECK_BRAND') {
+    let bestCard: ScreenNodeSnapshot | null = null;
+    let bestScore = 0;
+    for (const card of candidateVerticalCards) {
+      const lbl = normLabel(card);
+      let score = 0;
+      for (const tok of qTokens) {
+        if (lbl === tok) score += 12;
+        else if (lbl.includes(tok) || tok.includes(lbl)) score += 5;
+      }
+      for (const bw of boostWords) {
+        if (lbl === bw) score += 10;
+        else if (lbl.includes(bw) || bw.includes(lbl)) score += 6;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestCard = card;
+      }
+    }
+
+    const targetCard = bestCard || (yourVertHeader && candidateVerticalCards.length > 0 ? candidateVerticalCards[0] : null);
+    if (targetCard && ctx.goal !== 'CHECK_BRAND') {
       return {
         action: 'TAP',
-        targetText: matchingVerticalCard.text || 'Matching Vertical',
-        boundsCenter: [matchingVerticalCard.cx, matchingVerticalCard.cy],
+        targetText: targetCard.text || 'Vertical Card',
+        boundsCenter: [targetCard.cx, targetCard.cy],
         nextGoal: 'CHECK_BRAND',
         source: 'fast-rule',
-        reason: `Selecting matching vertical card "${matchingVerticalCard.text}" under Your Verticals`,
+        reason: `Clicking vertical card "${targetCard.text}" directly under Your Verticals (skipping Upload Front View)`,
       };
     }
 
@@ -237,7 +303,7 @@ export function matchFastFlipkartRule(
       };
     }
 
-    // 3B. Right-hand search input: "Enter Product Name, Brand, Flipkart URL here"
+    // 3B. Right-hand search input ONLY if no Your Verticals card was available
     const rightSearchInput = findNodeMatching(
       nodes,
       /enter\s+product\s+name|flipkart\s+url|search.*vertical|vertical|category/i,
@@ -406,7 +472,7 @@ export async function decideNextAutopilotAction(
     `Visible Screen Nodes (t=label, ed=editable, cl=clickable, c=[cx,cy]):`,
     JSON.stringify(compactNodes),
     `Return ONLY valid JSON: {"action":"TAP"|"TYPE"|"SCROLL"|"WAIT","targetText":"string","boundsCenter":[x,y],"inputValue":"string","pressEnter":false,"reason":"short reason"}`,
-    `RULES: 1) Always dismiss "A new way to add your variants!" by tapping "Continue" and tutorial popups by tapping "✕". 2) On "Select Vertical For Your Product", NEVER tap "Upload Front View" — instead click a matching vertical card under "Your Verticals" or type into "Enter Product Name, Brand, Flipkart URL here", then click "Select Brand". 3) On Select Brand, enter brand, tap "Check Brand", then tap "Create New Listing" (or "Upload Bulk File" in bulk_sheet mode).`,
+    `RULES: 1) Always close "List listings in bulk with 3 steps" modal immediately by tapping top-right "×" (or tapping "Next" -> "Next" -> "Done"), and dismiss "A new way to add your variants!" ("Continue") and tutorial popups ("✕"). 2) On "Select Vertical For Your Product", NEVER tap "Upload Front View" — immediately click a matching vertical card under "Your Verticals" (e.g. Toners, Lubricants, Ayurvedic), then click bottom-right blue "Select Brand". 3) On Select Brand, type brand into "Enter Brand Name", tap "Check Brand", then tap "Create New Listing" or "Continue" (or "Upload Bulk File" in bulk_sheet mode).`,
   ].join('\n');
 
   for (let i = 0; i < validKeys.length; i++) {

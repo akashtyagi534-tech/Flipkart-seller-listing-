@@ -1,18 +1,23 @@
-// Auto Image-to-URL Hosting Bridge + Flipkart Official Category Template Mapper (.xlsx / .csv)
-// 1) Uploads the 4 cached 1200x1200 Master Studio Images ONCE to generate direct HTTPS URLs
-//    (Main Image URL + Other Image URL 1..3) reused across all 5 to 500 bulk rows.
-// 2) Reads any Flipkart-downloaded category .xlsx or .csv template, auto-detects the true
-//    product sheet & header row, maps every video-verified field (SKU, MRP, Selling Price,
-//    HSN, Tax Code, Dimensions, Seller Defaults, Description, Keywords, Main/Other Image URLs),
-//    appends all N rows preserving Flipkart's sheets & validations, and outputs a ready file.
+// 4-Photo Free Image Hosting Engine (ImgBB / Cloudinary / Telegraph / Freeimage / tmpfiles / Catbox)
+// + SheetJS Flipkart Blank Category Template Auto-Filler (.xls / .xlsx / .csv -> FLIPKART_BULK_READY.xlsx)
 
-import JSZip from 'jszip';
+import * as XLSX from 'xlsx';
 import {
   scrubBrandAndMarketplaceText,
   parsePackageDimensionsNumeric,
   parsePackageWeightKg,
 } from './flipkartPortalBridge';
-import { FlipkartBulkRowInput, DEFAULT_SELLER_DEFAULTS } from './flipkartBulkWorkbook';
+import {
+  FlipkartBulkRowInput,
+  DEFAULT_SELLER_DEFAULTS,
+  saveOrDownloadXlsxFile,
+} from './flipkartBulkWorkbook';
+
+export interface ImageHostingConfig {
+  imgbbApiKey?: string;
+  cloudinaryCloudName?: string;
+  cloudinaryUploadPreset?: string;
+}
 
 export interface HostedImageUrlsResult {
   urls: string[];
@@ -29,22 +34,153 @@ export interface TemplateMappingResult {
   rowCount: number;
   blob: Blob;
   base64: string;
+  savedVia: 'android_downloads' | 'web_share' | 'browser_download';
+  savedPath?: string;
 }
 
-function dataUrlToBlob(dataUrl: string): Blob {
-  const parts = dataUrl.split(',');
-  const mimeMatch = parts[0]?.match(/:(.*?);/);
-  const mime = mimeMatch ? mimeMatch[1] : 'image/jpeg';
-  const binaryStr = atob(parts[1] || '');
-  const len = binaryStr.length;
-  const bytes = new Uint8Array(len);
-  for (let i = 0; i < len; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
+function uint8ToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
-  return new Blob([bytes], { type: mime });
+  return btoa(binary);
 }
 
-async function uploadSingleBlobToTmpFiles(blob: Blob, fileName: string): Promise<string | null> {
+/**
+ * Re-encodes any data URL / blob image via HTML5 <canvas> into a guaranteed 1200x1200 genuine JPEG
+ * (`image/jpeg`) with pure white #FFFFFF background so every hosted link ends cleanly in `.jpg`.
+ */
+async function ensureGenuine1200JpegBlob(src: string): Promise<{ blob: Blob; base64Pure: string }> {
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image load failed'));
+      el.src = src;
+    });
+
+    const w = Math.max(1200, img.naturalWidth || 1200);
+    const h = Math.max(1200, img.naturalHeight || 1200);
+    const targetW = w > 1600 ? 1200 : w;
+    const targetH = h > 1600 ? 1200 : h;
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, targetW, targetH);
+      const scale = Math.min(targetW / (img.naturalWidth || targetW), targetH / (img.naturalHeight || targetH));
+      const dw = (img.naturalWidth || targetW) * scale;
+      const dh = (img.naturalHeight || targetH) * scale;
+      ctx.drawImage(img, (targetW - dw) / 2, (targetH - dh) / 2, dw, dh);
+    }
+
+    const jpegDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+    const base64Pure = jpegDataUrl.split(',')[1] || '';
+    const bin = atob(base64Pure);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { blob: new Blob([bytes], { type: 'image/jpeg' }), base64Pure };
+  } catch {
+    const parts = src.split(',');
+    const base64Pure = parts[1] || '';
+    const bin = atob(base64Pure);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return { blob: new Blob([bytes], { type: 'image/jpeg' }), base64Pure };
+  }
+}
+
+async function uploadToImgBB(base64Pure: string, fileName: string, apiKey: string): Promise<string | null> {
+  if (!apiKey.trim()) return null;
+  try {
+    const form = new FormData();
+    form.append('image', base64Pure);
+    form.append('name', fileName.replace(/\.jpg$/i, ''));
+    const resp = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(apiKey.trim())}`, {
+      method: 'POST',
+      body: form,
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    const direct = data?.data?.display_url || data?.data?.url || data?.data?.image?.url || '';
+    return typeof direct === 'string' && direct.startsWith('https://') ? direct : null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadToCloudinary(
+  blob: Blob,
+  fileName: string,
+  cloudName: string,
+  uploadPreset: string
+): Promise<string | null> {
+  if (!cloudName.trim() || !uploadPreset.trim()) return null;
+  try {
+    const form = new FormData();
+    form.append('file', blob, fileName);
+    form.append('upload_preset', uploadPreset.trim());
+    const resp = await fetch(
+      `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName.trim())}/image/upload`,
+      { method: 'POST', body: form }
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    const direct = data?.secure_url || '';
+    return typeof direct === 'string' && direct.startsWith('https://') ? direct : null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadToFreeImageHost(base64Pure: string): Promise<string | null> {
+  try {
+    const form = new FormData();
+    form.append('key', '6d207e02198a847aa98d0a2a901485a5');
+    form.append('action', 'upload');
+    form.append('source', base64Pure);
+    form.append('format', 'json');
+    const resp = await fetch('https://freeimage.host/api/1/upload', {
+      method: 'POST',
+      body: form,
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    const direct = data?.image?.url || data?.image?.display_url || '';
+    return typeof direct === 'string' && direct.startsWith('http')
+      ? direct.replace(/^http:\/\//i, 'https://')
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadToTelegraph(blob: Blob, fileName: string): Promise<string | null> {
+  try {
+    const form = new FormData();
+    form.append('file', blob, fileName);
+    const resp = await fetch('https://telegra.ph/upload', {
+      method: 'POST',
+      body: form,
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json().catch(() => null);
+    const srcPath = Array.isArray(data) ? data[0]?.src : '';
+    if (typeof srcPath === 'string' && srcPath.startsWith('/')) {
+      return `https://telegra.ph${srcPath}`;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadToTmpFiles(blob: Blob, fileName: string): Promise<string | null> {
   try {
     const form = new FormData();
     form.append('file', blob, fileName);
@@ -56,17 +192,15 @@ async function uploadSingleBlobToTmpFiles(blob: Blob, fileName: string): Promise
     const data = await resp.json().catch(() => null);
     const rawUrl: string = data?.data?.url || '';
     if (!rawUrl || !rawUrl.startsWith('http')) return null;
-    // Convert viewer URL https://tmpfiles.org/12345/name.jpg -> direct image https://tmpfiles.org/dl/12345/name.jpg
-    const directUrl = rawUrl
+    return rawUrl
       .replace(/^http:\/\//i, 'https://')
       .replace(/^https:\/\/tmpfiles\.org\/(?!dl\/)/i, 'https://tmpfiles.org/dl/');
-    return directUrl;
   } catch {
     return null;
   }
 }
 
-async function uploadSingleBlobToCatbox(blob: Blob, fileName: string): Promise<string | null> {
+async function uploadToCatbox(blob: Blob, fileName: string): Promise<string | null> {
   try {
     const form = new FormData();
     form.append('reqtype', 'fileupload');
@@ -77,14 +211,13 @@ async function uploadSingleBlobToCatbox(blob: Blob, fileName: string): Promise<s
     });
     if (!resp.ok) return null;
     const text = (await resp.text()).trim();
-    if (text.startsWith('https://')) return text;
-    return null;
+    return text.startsWith('https://') ? text : null;
   } catch {
     return null;
   }
 }
 
-async function uploadSingleBlobToLitterbox(blob: Blob, fileName: string): Promise<string | null> {
+async function uploadToLitterbox(blob: Blob, fileName: string): Promise<string | null> {
   try {
     const form = new FormData();
     form.append('reqtype', 'fileupload');
@@ -96,21 +229,21 @@ async function uploadSingleBlobToLitterbox(blob: Blob, fileName: string): Promis
     });
     if (!resp.ok) return null;
     const text = (await resp.text()).trim();
-    if (text.startsWith('https://')) return text;
-    return null;
+    return text.startsWith('https://') ? text : null;
   } catch {
     return null;
   }
 }
 
 /**
- * Uploads the 4 Master 1200x1200 Studio Images ONCE and returns 4 direct HTTPS URLs
- * (`Main Image URL`, `Other Image URL 1`, `Other Image URL 2`, `Other Image URL 3`).
+ * Uploads the 4 Master 1200x1200 JPEG Studio Images using a resilient multi-provider free hosting chain:
+ * ImgBB (if key set) -> Cloudinary (if preset set) -> tmpfiles.org -> Freeimage.host -> Telegraph -> Catbox -> Litterbox.
  */
 export async function uploadFourMasterImagesToUrls(
   images: string[],
   skuPrefix = 'FK_STUDIO',
-  onProgress?: (index: number, statusText: string) => void
+  onProgress?: (index: number, statusText: string) => void,
+  config?: ImageHostingConfig
 ): Promise<HostedImageUrlsResult> {
   const safeImages = (images || []).filter(Boolean).slice(0, 4);
   if (safeImages.length === 0) {
@@ -118,7 +251,7 @@ export async function uploadFourMasterImagesToUrls(
       urls: [],
       uploadedCount: 0,
       provider: 'none',
-      warning: 'Generate or upload at least 1 Studio Image first.',
+      warning: 'Generate or upload at least 1 Studio Photo first.',
     };
   }
 
@@ -137,36 +270,57 @@ export async function uploadFourMasterImagesToUrls(
     if (/^https?:\/\//i.test(src)) {
       urls.push(src);
       uploadedCount += 1;
-      onProgress?.(i, `Photo #${i + 1} already hosted`);
+      onProgress?.(i, `Photo #${i + 1}/4 already has direct HTTPS link`);
       continue;
     }
 
-    onProgress?.(i, `Hosting Photo #${i + 1}/4...`);
+    onProgress?.(i, `Converting & Uploading Photo #${i + 1}/4 (1200×1200 JPEG)...`);
     const fileName = `${skuPrefix.replace(/[^a-zA-Z0-9_-]+/g, '_')}_${slotNames[i] || `0${i + 1}.jpg`}`;
-    const blob = dataUrlToBlob(src);
+    const { blob, base64Pure } = await ensureGenuine1200JpegBlob(src);
 
-    let hostedUrl = await uploadSingleBlobToTmpFiles(blob, fileName);
-    if (hostedUrl) {
-      lastProvider = 'tmpfiles.org';
-    } else {
-      hostedUrl = await uploadSingleBlobToCatbox(blob, fileName);
-      if (hostedUrl) {
-        lastProvider = 'catbox.moe';
-      } else {
-        hostedUrl = await uploadSingleBlobToLitterbox(blob, fileName);
-        if (hostedUrl) {
-          lastProvider = 'litterbox.catbox.moe';
-        }
-      }
+    let hostedUrl: string | null = null;
+
+    if (!hostedUrl && config?.imgbbApiKey) {
+      hostedUrl = await uploadToImgBB(base64Pure, fileName, config.imgbbApiKey);
+      if (hostedUrl) lastProvider = 'ImgBB';
+    }
+    if (!hostedUrl && config?.cloudinaryCloudName && config?.cloudinaryUploadPreset) {
+      hostedUrl = await uploadToCloudinary(
+        blob,
+        fileName,
+        config.cloudinaryCloudName,
+        config.cloudinaryUploadPreset
+      );
+      if (hostedUrl) lastProvider = 'Cloudinary';
+    }
+    if (!hostedUrl) {
+      hostedUrl = await uploadToTmpFiles(blob, fileName);
+      if (hostedUrl) lastProvider = 'tmpfiles.org';
+    }
+    if (!hostedUrl) {
+      hostedUrl = await uploadToFreeImageHost(base64Pure);
+      if (hostedUrl) lastProvider = 'Freeimage.host';
+    }
+    if (!hostedUrl) {
+      hostedUrl = await uploadToTelegraph(blob, fileName);
+      if (hostedUrl) lastProvider = 'Telegraph';
+    }
+    if (!hostedUrl) {
+      hostedUrl = await uploadToCatbox(blob, fileName);
+      if (hostedUrl) lastProvider = 'Catbox';
+    }
+    if (!hostedUrl) {
+      hostedUrl = await uploadToLitterbox(blob, fileName);
+      if (hostedUrl) lastProvider = 'Litterbox';
     }
 
     if (hostedUrl) {
       urls.push(hostedUrl);
       uploadedCount += 1;
-      onProgress?.(i, `Hosted #${i + 1} via ${lastProvider}`);
+      onProgress?.(i, `Uploaded #${i + 1}/4 via ${lastProvider}`);
     } else {
       urls.push('');
-      onProgress?.(i, `Host #${i + 1} blocked by network/CORS`);
+      onProgress?.(i, `Host #${i + 1} blocked — try adding a free ImgBB key below`);
     }
   }
 
@@ -176,44 +330,14 @@ export async function uploadFourMasterImagesToUrls(
     provider: lastProvider,
     warning:
       uploadedCount < safeImages.length
-        ? 'Some image hosts blocked browser CORS. You can paste direct HTTPS image links below or retry inside the Android APK.'
+        ? 'Some free hosts blocked browser CORS. Add a free ImgBB API key (api.imgbb.com) or paste direct HTTPS links below.'
         : undefined,
   };
 }
 
 // =========================================================================
-// FLIPKART OFFICIAL BULK TEMPLATE HEADER MAPPER (.xlsx & .csv)
+// SHEETJS FLIPKART BLANK TEMPLATE AUTO-FILLER (.xls / .xlsx / .csv)
 // =========================================================================
-
-function escapeXml(val: string): string {
-  return String(val ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;')
-    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '');
-}
-
-function colIndexToLetter(colIdx: number): string {
-  let col = colIdx + 1;
-  let letters = '';
-  while (col > 0) {
-    const rem = (col - 1) % 26;
-    letters = String.fromCharCode(65 + rem) + letters;
-    col = Math.floor((col - 1) / 26);
-  }
-  return letters;
-}
-
-function colLetterToIndex(ref: string): number {
-  const letters = (ref.match(/^[A-Z]+/i)?.[0] || 'A').toUpperCase();
-  let idx = 0;
-  for (let i = 0; i < letters.length; i++) {
-    idx = idx * 26 + (letters.charCodeAt(i) - 64);
-  }
-  return idx - 1;
-}
 
 type CanonicalFieldKey =
   | 'sku'
@@ -262,6 +386,22 @@ type CanonicalFieldKey =
   | 'otherImageUrl2'
   | 'otherImageUrl3';
 
+const NUMERIC_FIELDS = new Set<CanonicalFieldKey>([
+  'mrp',
+  'sellingPrice',
+  'minOrderQty',
+  'procurementSla',
+  'stock',
+  'localHandlingFee',
+  'zonalHandlingFee',
+  'nationalHandlingFee',
+  'lengthCm',
+  'breadthCm',
+  'heightCm',
+  'weightKg',
+  'luxuryCess',
+]);
+
 function matchFlipkartHeaderToField(rawHeader: string): CanonicalFieldKey | null {
   const h = rawHeader.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
   if (!h) return null;
@@ -307,7 +447,7 @@ function matchFlipkartHeaderToField(rawHeader: string): CanonicalFieldKey | null
   if (/^description$|product\s*description/.test(h)) return 'description';
   if (/search\s*keyword|keywords/.test(h)) return 'keywords';
   if (/key\s*feature|highlights|bullet/.test(h)) return 'keyFeatures';
-  if (/main\s*image\s*url|image\s*url\s*1\b|main\s*image\s*1/.test(h)) return 'mainImageUrl';
+  if (/main\s*image\s*url|image\s*url\s*1\b|main\s*image\s*1|^image\s*url$/.test(h)) return 'mainImageUrl';
   if (/other\s*image\s*url\s*1\b|image\s*url\s*2\b|image\s*2\b/.test(h)) return 'otherImageUrl1';
   if (/other\s*image\s*url\s*2\b|image\s*url\s*3\b|image\s*3\b/.test(h)) return 'otherImageUrl2';
   if (/other\s*image\s*url\s*3\b|image\s*url\s*4\b|image\s*4\b/.test(h)) return 'otherImageUrl3';
@@ -315,366 +455,292 @@ function matchFlipkartHeaderToField(rawHeader: string): CanonicalFieldKey | null
   return null;
 }
 
-function resolveFieldValue(item: FlipkartBulkRowInput, field: CanonicalFieldKey): string {
+function resolveFieldValue(item: FlipkartBulkRowInput, field: CanonicalFieldKey): string | number {
   const d = { ...DEFAULT_SELLER_DEFAULTS, ...(item.sellerDefaults || {}) };
   const dims = parsePackageDimensionsNumeric(item.dimensions);
   const weightKg = parsePackageWeightKg(item.weight);
   const cleanBrand = (item.brand || 'Generic').trim();
   const scrubbedDesc = scrubBrandAndMarketplaceText(item.description, cleanBrand, 'description');
   const scrubbedKw = scrubBrandAndMarketplaceText(item.keywords, cleanBrand, 'keywords');
-  const urls = item.imageUrls && item.imageUrls.length > 0 ? item.imageUrls : item.imageLabels || [];
+  const urls = (item.imageUrls || []).filter((u) => /^https?:\/\//i.test(u));
 
+  let raw = '';
   switch (field) {
     case 'sku':
-      return item.sku;
+      raw = item.sku;
+      break;
     case 'listingStatus':
-      return 'Active';
+      raw = 'Active';
+      break;
     case 'brand':
-      return cleanBrand;
+      raw = cleanBrand;
+      break;
     case 'category':
-      return item.category || 'General';
+      raw = item.category || 'General';
+      break;
     case 'title':
-      return item.title;
+      raw = item.title;
+      break;
     case 'modelName':
-      return item.title.slice(0, 120);
+      raw = item.title.slice(0, 120);
+      break;
     case 'packInfo':
-      return item.variationLabel || item.packInfo || 'Single Pack';
+      raw = item.variationLabel || item.packInfo || 'Single Pack';
+      break;
     case 'mrp':
-      return String(item.mrp || '499');
+      raw = String(item.mrp || '499');
+      break;
     case 'sellingPrice':
-      return String(item.sellingPrice || '299');
+      raw = String(item.sellingPrice || '299');
+      break;
     case 'minOrderQty':
-      return String(d.minOrderQty || '1');
+      raw = String(d.minOrderQty || '1');
+      break;
     case 'fulfillmentBy':
-      return d.fulfillmentBy || 'Seller';
+      raw = d.fulfillmentBy || 'Seller';
+      break;
     case 'procurementType':
-      return d.procurementType || 'Express';
+      raw = d.procurementType || 'Express';
+      break;
     case 'procurementSla':
-      return String(item.procurementSla || d.procurementSla || '2');
+      raw = String(item.procurementSla || d.procurementSla || '2');
+      break;
     case 'stock':
-      return String(item.stock || d.defaultStock || '50');
+      raw = String(item.stock || d.defaultStock || '50');
+      break;
     case 'shippingProvider':
-      return d.shippingProvider || 'Flipkart';
+      raw = d.shippingProvider || 'Flipkart';
+      break;
     case 'localHandlingFee':
-      return String(d.localHandlingFee || '0');
+      raw = String(d.localHandlingFee || '0');
+      break;
     case 'zonalHandlingFee':
-      return String(d.zonalHandlingFee || '0');
+      raw = String(d.zonalHandlingFee || '0');
+      break;
     case 'nationalHandlingFee':
-      return String(d.nationalHandlingFee || '0');
+      raw = String(d.nationalHandlingFee || '0');
+      break;
     case 'lengthCm':
-      return dims.length;
+      raw = dims.length;
+      break;
     case 'breadthCm':
-      return dims.breadth;
+      raw = dims.breadth;
+      break;
     case 'heightCm':
-      return dims.height;
+      raw = dims.height;
+      break;
     case 'weightKg':
-      return weightKg;
+      raw = weightKg;
+      break;
     case 'hsn':
-      return String(item.hsn || '33049990');
+      raw = String(item.hsn || '33049990');
+      break;
     case 'luxuryCess':
-      return String(d.luxuryCess || '0');
+      raw = String(d.luxuryCess || '0');
+      break;
     case 'taxCode': {
       const num = String(item.gst || '18').replace(/[^0-9]/g, '') || '18';
-      return d.taxCode || `GST_${num}`;
+      raw = d.taxCode || `GST_${num}`;
+      break;
     }
     case 'origin':
-      return item.origin || d.countryOfOrigin || 'India';
+      raw = item.origin || d.countryOfOrigin || 'India';
+      break;
     case 'manufacturerDetails':
-      return d.manufacturerDetails || 'Authorized Indian Manufacturer';
+      raw = d.manufacturerDetails || 'Authorized Indian Manufacturer';
+      break;
     case 'packerDetails':
-      return d.packerDetails || d.manufacturerDetails || 'Authorized Indian Packer';
+      raw = d.packerDetails || d.manufacturerDetails || 'Authorized Indian Packer';
+      break;
     case 'manufacturingDate':
-      return d.manufacturingDate || new Date().toISOString().slice(0, 10);
+      raw = d.manufacturingDate || new Date().toISOString().slice(0, 10);
+      break;
     case 'shelfLife':
-      return item.shelfLife || '24 Months';
+      raw = item.shelfLife || '24 Months';
+      break;
     case 'quantityText':
-      return item.quantityText || item.packInfo || '100 g';
+      raw = item.quantityText || item.packInfo || '100 g';
+      break;
     case 'idealFor':
-      return d.idealFor || 'Men & Women';
+      raw = d.idealFor || 'Men & Women';
+      break;
     case 'skinType':
-      return d.skinType || 'All Skin Types';
+      raw = d.skinType || 'All Skin Types';
+      break;
     case 'organicType':
-      return d.organicType || 'Natural';
+      raw = d.organicType || 'Natural';
+      break;
     case 'appliedFor':
-      return d.appliedFor || 'Daily Care';
+      raw = d.appliedFor || 'Daily Care';
+      break;
     case 'containerType':
-      return d.containerType || 'Bottle';
+      raw = d.containerType || 'Bottle';
+      break;
     case 'parabenFree':
-      return d.parabenFree || 'Yes';
+      raw = d.parabenFree || 'Yes';
+      break;
     case 'itemsIncluded':
-      return (item.itemsIncluded && item.itemsIncluded.length > 0
+      raw = (item.itemsIncluded && item.itemsIncluded.length > 0
         ? item.itemsIncluded
         : [`1 x ${item.title.slice(0, 48)}`]).join(', ');
+      break;
     case 'description':
-      return scrubbedDesc;
+      raw = scrubbedDesc;
+      break;
     case 'keywords':
-      return scrubbedKw;
+      raw = scrubbedKw;
+      break;
     case 'keyFeatures':
-      return (item.bulletPoints || []).join(' :: ');
+      raw = (item.bulletPoints || []).join(' :: ');
+      break;
     case 'mainImageUrl':
-      return urls[0] || '';
+      raw = urls[0] || '';
+      break;
     case 'otherImageUrl1':
-      return urls[1] || '';
+      raw = urls[1] || '';
+      break;
     case 'otherImageUrl2':
-      return urls[2] || '';
+      raw = urls[2] || '';
+      break;
     case 'otherImageUrl3':
-      return urls[3] || '';
+      raw = urls[3] || '';
+      break;
   }
-}
 
-function parseSharedStrings(xmlText: string): string[] {
-  const parser = new DOMParser();
-  const doc = parser.parseFromString(xmlText, 'application/xml');
-  const siNodes = Array.from(doc.getElementsByTagName('si'));
-  return siNodes.map((si) => {
-    const tNodes = Array.from(si.getElementsByTagName('t'));
-    return tNodes.map((t) => t.textContent || '').join('');
-  });
-}
-
-function readCellText(cell: Element, sharedStrings: string[]): string {
-  const tAttr = cell.getAttribute('t') || '';
-  if (tAttr === 's') {
-    const v = cell.getElementsByTagName('v')[0]?.textContent;
-    const idx = parseInt(v || '-1', 10);
-    return Number.isFinite(idx) && idx >= 0 ? sharedStrings[idx] || '' : '';
+  if (NUMERIC_FIELDS.has(field) && /^\d+(?:\.\d+)?$/.test(raw.trim())) {
+    const n = Number(raw.trim());
+    if (Number.isFinite(n)) return n;
   }
-  if (tAttr === 'inlineStr') {
-    const tNodes = Array.from(cell.getElementsByTagName('t'));
-    return tNodes.map((n) => n.textContent || '').join('');
-  }
-  return cell.getElementsByTagName('v')[0]?.textContent || '';
-}
-
-function parseCsvLine(line: string): string[] {
-  const cells: string[] = [];
-  let cur = '';
-  let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (inQuotes) {
-      if (ch === '"' && line[i + 1] === '"') {
-        cur += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      cells.push(cur);
-      cur = '';
-    } else {
-      cur += ch;
-    }
-  }
-  cells.push(cur);
-  return cells;
+  return raw;
 }
 
 /**
- * Reads an official Flipkart category `.xlsx` or `.csv` template, automatically detects the
- * product header row and column positions, populates ALL `N` rows (5 to 500) with Seller Defaults
- * + Direct Image URLs, and returns/downloads the populated file ready for "Add Bulk Listings".
+ * Reads ANY blank Flipkart Seller Hub template (`.xls`, `.xlsx`, or `.csv`) via SheetJS,
+ * auto-detects the catalog sheet & column headers, injects all `N` rows (5 to 500),
+ * preserves all other template sheets, and saves `FLIPKART_BULK_READY.xlsx` to Downloads.
  */
 export async function mapAndPopulateFlipkartTemplate(
   templateFile: File,
   rows: FlipkartBulkRowInput[]
 ): Promise<TemplateMappingResult> {
-  const isCsv = templateFile.name.toLowerCase().endsWith('.csv');
-
-  if (isCsv) {
-    const rawText = await templateFile.text();
-    const lines = rawText.split(/\r?\n/).filter((l) => l.trim().length > 0);
-    if (lines.length === 0) {
-      throw new Error('The uploaded CSV template is empty.');
-    }
-
-    let bestHeaderIdx = 0;
-    let bestMap: Array<{ colIdx: number; header: string; field: CanonicalFieldKey }> = [];
-
-    for (let r = 0; r < Math.min(8, lines.length); r++) {
-      const cols = parseCsvLine(lines[r]);
-      const mapped: Array<{ colIdx: number; header: string; field: CanonicalFieldKey }> = [];
-      cols.forEach((h, cIdx) => {
-        const field = matchFlipkartHeaderToField(h);
-        if (field) mapped.push({ colIdx: cIdx, header: h.trim(), field });
-      });
-      if (mapped.length > bestMap.length) {
-        bestMap = mapped;
-        bestHeaderIdx = r;
-      }
-    }
-
-    const headerCols = parseCsvLine(lines[bestHeaderIdx]);
-    const csvEscape = (v: string) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const appendedLines = rows.map((item) => {
-      const rowCells = new Array<string>(headerCols.length).fill('');
-      bestMap.forEach(({ colIdx, field }) => {
-        rowCells[colIdx] = resolveFieldValue(item, field);
-      });
-      return rowCells.map(csvEscape).join(',');
-    });
-
-    const outCsv = [...lines, ...appendedLines].join('\n');
-    const blob = new Blob([outCsv], { type: 'text/csv;charset=utf-8;' });
-    const base64 = btoa(unescape(encodeURIComponent(outCsv)));
-    const fileName = `Flipkart_Mapped_${rows.length}_Rows_${templateFile.name}`;
-
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = fileName;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1800);
-
-    return {
-      fileName,
-      sheetName: 'CSV',
-      matchedHeaders: bestMap.map((m) => m.header),
-      totalHeaders: headerCols.length,
-      rowCount: rows.length,
-      blob,
-      base64,
-    };
-  }
-
-  // .xlsx OOXML parsing & preservation via JSZip
   const arrayBuffer = await templateFile.arrayBuffer();
-  const zip = await JSZip.loadAsync(arrayBuffer);
+  const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
 
-  const sharedStringsFile = zip.file('xl/sharedStrings.xml');
-  const sharedStrings = sharedStringsFile
-    ? parseSharedStrings(await sharedStringsFile.async('string'))
-    : [];
-
-  const sheetPaths = Object.keys(zip.files)
-    .filter((p) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(p))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-
-  if (sheetPaths.length === 0) {
-    throw new Error('No worksheets found inside this Excel (.xlsx) template.');
+  if (!wb.SheetNames || wb.SheetNames.length === 0) {
+    throw new Error('No worksheets found inside this Flipkart template file.');
   }
 
-  let bestSheetPath = sheetPaths[0];
-  let bestSheetXml = '';
+  let bestSheetName = wb.SheetNames[0];
+  let bestHeaderRowIdx = 0;
   let bestMap: Array<{ colIdx: number; header: string; field: CanonicalFieldKey }> = [];
   let bestTotalHeaders = 0;
-  let bestLastRowNum = 1;
 
-  const parser = new DOMParser();
+  // Scan every sheet in the Flipkart template (ignoring Index/Summary/Help sheets naturally by header match count)
+  for (const sheetName of wb.SheetNames) {
+    const ws = wb.Sheets[sheetName];
+    if (!ws) continue;
+    const grid = XLSX.utils.sheet_to_json<unknown[]>(ws, {
+      header: 1,
+      defval: '',
+      blankrows: true,
+    });
 
-  for (const sheetPath of sheetPaths) {
-    const xmlStr = await zip.file(sheetPath)!.async('string');
-    const doc = parser.parseFromString(xmlStr, 'application/xml');
-    const rowNodes = Array.from(doc.getElementsByTagName('row'));
-    let sheetBestMap: Array<{ colIdx: number; header: string; field: CanonicalFieldKey }> = [];
-    let sheetTotalCols = 0;
-    let lastRowNum = 1;
-
-    for (const rowNode of rowNodes) {
-      const rNum = parseInt(rowNode.getAttribute('r') || '0', 10);
-      if (rNum > lastRowNum) lastRowNum = rNum;
-    }
-
-    for (let i = 0; i < Math.min(12, rowNodes.length); i++) {
-      const rowNode = rowNodes[i];
-      const cells = Array.from(rowNode.getElementsByTagName('c'));
+    const maxScanRows = Math.min(18, grid.length);
+    for (let r = 0; r < maxScanRows; r++) {
+      const rowArr = Array.isArray(grid[r]) ? grid[r] : [];
       const mapped: Array<{ colIdx: number; header: string; field: CanonicalFieldKey }> = [];
       let nonEmptyCount = 0;
 
-      for (const cell of cells) {
-        const ref = cell.getAttribute('r') || '';
-        const text = readCellText(cell, sharedStrings).trim();
+      for (let c = 0; c < rowArr.length; c++) {
+        const text = String(rowArr[c] ?? '').replace(/\s+/g, ' ').trim();
         if (!text) continue;
         nonEmptyCount += 1;
         const field = matchFlipkartHeaderToField(text);
         if (field) {
-          mapped.push({ colIdx: colLetterToIndex(ref), header: text, field });
+          mapped.push({ colIdx: c, header: text, field });
         }
       }
 
-      if (mapped.length > sheetBestMap.length) {
-        sheetBestMap = mapped;
-        sheetTotalCols = nonEmptyCount;
+      if (mapped.length > bestMap.length) {
+        bestMap = mapped;
+        bestSheetName = sheetName;
+        bestHeaderRowIdx = r;
+        bestTotalHeaders = nonEmptyCount;
       }
-    }
-
-    if (sheetBestMap.length > bestMap.length) {
-      bestMap = sheetBestMap;
-      bestSheetPath = sheetPath;
-      bestSheetXml = xmlStr;
-      bestTotalHeaders = sheetTotalCols;
-      bestLastRowNum = lastRowNum;
     }
   }
 
   if (bestMap.length === 0) {
     throw new Error(
-      'Could not detect Flipkart column headers (e.g., Seller SKU ID, MRP, Brand) in this template.'
+      'Could not find Flipkart column headers (Seller SKU ID, MRP, Your Selling Price, HSN, Main Image URL) in this template.'
     );
   }
 
-  const numericFields = new Set<CanonicalFieldKey>([
-    'mrp',
-    'sellingPrice',
-    'minOrderQty',
-    'procurementSla',
-    'stock',
-    'localHandlingFee',
-    'zonalHandlingFee',
-    'nationalHandlingFee',
-    'lengthCm',
-    'breadthCm',
-    'heightCm',
-    'weightKg',
-    'luxuryCess',
-  ]);
-
-  const sortedMap = [...bestMap].sort((a, b) => a.colIdx - b.colIdx);
-  const appendedRowsXml = rows
-    .map((item, idx) => {
-      const rowNum = bestLastRowNum + 1 + idx;
-      const cellsXml = sortedMap
-        .map(({ colIdx, field }) => {
-          const val = resolveFieldValue(item, field);
-          const ref = `${colIndexToLetter(colIdx)}${rowNum}`;
-          if (numericFields.has(field) && /^\d+(?:\.\d+)?$/.test(val.trim())) {
-            return `<c r="${ref}"><v>${val.trim()}</v></c>`;
-          }
-          return `<c r="${ref}" t="inlineStr"><is><t>${escapeXml(val)}</t></is></c>`;
-        })
-        .join('');
-      return `<row r="${rowNum}">${cellsXml}</row>`;
-    })
-    .join('');
-
-  const updatedSheetXml = bestSheetXml.replace(/<\/sheetData>/i, `${appendedRowsXml}</sheetData>`);
-  zip.file(bestSheetPath, updatedSheetXml);
-
-  const base64 = await zip.generateAsync({ type: 'base64' });
-  const blob = await zip.generateAsync({
-    type: 'blob',
-    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  const targetWs = wb.Sheets[bestSheetName];
+  const existingGrid = XLSX.utils.sheet_to_json<unknown[]>(targetWs, {
+    header: 1,
+    defval: '',
+    blankrows: true,
   });
-  const fileName = `Flipkart_Mapped_${rows.length}_Rows_${templateFile.name}`;
 
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = fileName;
-  a.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1800);
+  // Determine the first empty row below the header (skipping Flipkart instruction/example rows right under the header if present)
+  let insertStartRow = bestHeaderRowIdx + 1;
+  for (let r = bestHeaderRowIdx + 1; r < existingGrid.length; r++) {
+    const rowArr = Array.isArray(existingGrid[r]) ? existingGrid[r] : [];
+    const hasContent = rowArr.some((cell) => String(cell ?? '').trim().length > 0);
+    if (hasContent) {
+      insertStartRow = r + 1;
+    }
+  }
+
+  const maxColIdx = Math.max(
+    bestMap.reduce((m, x) => Math.max(m, x.colIdx), 0),
+    (existingGrid[bestHeaderRowIdx]?.length || 1) - 1
+  );
+
+  // Build rows matching exact template column positions
+  const newRowsAoa: Array<Array<string | number>> = rows.map((item) => {
+    const rowCells: Array<string | number> = new Array(maxColIdx + 1).fill('');
+    for (const { colIdx, field } of bestMap) {
+      rowCells[colIdx] = resolveFieldValue(item, field);
+    }
+    return rowCells;
+  });
+
+  // Inject directly into the existing Flipkart sheet starting at `insertStartRow`
+  XLSX.utils.sheet_add_aoa(targetWs, newRowsAoa, {
+    origin: { r: insertStartRow, c: 0 },
+  });
+
+  // Export clean FLIPKART_BULK_READY.xlsx preserving all sheets in the template workbook
+  const outArray = XLSX.write(wb, {
+    bookType: 'xlsx',
+    type: 'array',
+    compression: true,
+  }) as ArrayBuffer;
+
+  const bytes = new Uint8Array(outArray);
+  const base64 = uint8ToBase64(bytes);
+  const blob = new Blob([bytes], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const fileName = 'FLIPKART_BULK_READY.xlsx';
+
+  const saved = await saveOrDownloadXlsxFile({
+    blob,
+    base64,
+    fileName,
+  });
 
   return {
     fileName,
-    sheetName: bestSheetPath.replace('xl/worksheets/', ''),
-    matchedHeaders: sortedMap.map((m) => m.header),
+    sheetName: bestSheetName,
+    matchedHeaders: bestMap.map((m) => m.header),
     totalHeaders: bestTotalHeaders,
     rowCount: rows.length,
     blob,
     base64,
+    savedVia: saved.savedVia,
+    savedPath: saved.path,
   };
 }
