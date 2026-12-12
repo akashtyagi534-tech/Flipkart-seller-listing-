@@ -2,13 +2,17 @@ package com.autolister.pro.ai;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
@@ -418,6 +422,29 @@ public class FlipkartPortalPlugin extends Plugin {
         }
 
         @JavascriptInterface
+        public void onGatedBrandAlert(String brandName, String message) {
+            mainHandler.post(() -> {
+                autopilotPaused = true;
+                Activity activity = getActivity();
+                if (activity != null) updatePausePillStyle(activity);
+                syncPauseStateToWebView();
+                String alertText = "⚠ Gated Brand: " + (brandName != null ? brandName : "") + " — Paused";
+                if (statusLabel != null) {
+                    statusLabel.setText(alertText);
+                    statusLabel.setTextColor(Color.parseColor("#FCA5A5"));
+                }
+                if (autoFillPill != null) {
+                    autoFillPill.setVisibility(View.VISIBLE);
+                    autoFillPill.setText(alertText);
+                }
+                JSObject evt = new JSObject();
+                evt.put("brandName", brandName != null ? brandName : "");
+                evt.put("message", message != null ? message : alertText);
+                notifyListeners("gatedBrandAlert", evt);
+            });
+        }
+
+        @JavascriptInterface
         public void onAutoFillProgress(int filledFields, int attachedImages, String sku) {
             onAutoFillProgress(filledFields, attachedImages, sku, "", 0, false);
         }
@@ -643,15 +670,16 @@ public class FlipkartPortalPlugin extends Plugin {
 
             webContainer.addView(portalWebView);
 
-            // Floating Auto-Fill Progress + Emergency Pause Pill Container (visible in autofill mode)
+            // Floating Auto-Fill Progress + Emergency Pause Pill Container (Bottom-Left — zero header overlap)
             LinearLayout floatingOverlayRow = new LinearLayout(activity);
             floatingOverlayRow.setOrientation(LinearLayout.HORIZONTAL);
             floatingOverlayRow.setGravity(Gravity.CENTER_VERTICAL);
             FrameLayout.LayoutParams overlayRowParams = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
             );
-            overlayRowParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            overlayRowParams.topMargin = dp(activity, 10);
+            overlayRowParams.gravity = Gravity.BOTTOM | Gravity.START;
+            overlayRowParams.leftMargin = dp(activity, 12);
+            overlayRowParams.bottomMargin = dp(activity, 22);
             floatingOverlayRow.setLayoutParams(overlayRowParams);
 
             autoFillPill = new TextView(activity);
@@ -1051,6 +1079,81 @@ public class FlipkartPortalPlugin extends Plugin {
             res.put("injected", true);
             call.resolve(res);
         });
+    }
+
+    @PluginMethod
+    public void getDeviceThermalStatus(PluginCall call) {
+        JSObject res = new JSObject();
+        float tempC = 32.0f;
+        int batteryPct = 100;
+        boolean isCharging = false;
+        int thermalCode = 0;
+        String thermalName = "NONE";
+
+        try {
+            Context ctx = getContext();
+            if (ctx != null) {
+                Intent batteryIntent = ctx.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                if (batteryIntent != null) {
+                    int rawTemp = batteryIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 320);
+                    tempC = rawTemp / 10.0f;
+                    int level = batteryIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+                    int scale = batteryIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
+                    if (level >= 0 && scale > 0) {
+                        batteryPct = Math.round((level * 100f) / scale);
+                    }
+                    int status = batteryIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+                    isCharging = (status == BatteryManager.BATTERY_STATUS_CHARGING
+                            || status == BatteryManager.BATTERY_STATUS_FULL);
+                }
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                    if (pm != null) {
+                        thermalCode = pm.getCurrentThermalStatus();
+                        switch (thermalCode) {
+                            case PowerManager.THERMAL_STATUS_NONE:
+                                thermalName = "NONE";
+                                break;
+                            case PowerManager.THERMAL_STATUS_LIGHT:
+                                thermalName = "LIGHT";
+                                break;
+                            case PowerManager.THERMAL_STATUS_MODERATE:
+                                thermalName = "MODERATE";
+                                break;
+                            case PowerManager.THERMAL_STATUS_SEVERE:
+                                thermalName = "SEVERE";
+                                break;
+                            case PowerManager.THERMAL_STATUS_CRITICAL:
+                            case PowerManager.THERMAL_STATUS_EMERGENCY:
+                            case PowerManager.THERMAL_STATUS_SHUTDOWN:
+                                thermalName = "CRITICAL";
+                                break;
+                            default:
+                                thermalName = "NORMAL";
+                                break;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+
+        boolean shouldCoolDown = (tempC > 41.0f) || (thermalCode >= 2); // >= THERMAL_STATUS_MODERATE
+        String levelLabel = shouldCoolDown
+                ? "hot"
+                : (tempC >= 38.5f || thermalCode == 1)
+                ? "warm"
+                : (tempC <= 34.0f ? "cool" : "normal");
+
+        res.put("tempC", Math.round(tempC * 10.0) / 10.0);
+        res.put("batteryPct", batteryPct);
+        res.put("isCharging", isCharging);
+        res.put("thermalCode", thermalCode);
+        res.put("thermalName", thermalName);
+        res.put("status", levelLabel);
+        res.put("shouldCoolDown", shouldCoolDown);
+        call.resolve(res);
     }
 
     @PluginMethod

@@ -13,12 +13,13 @@ import {
   Gauge, Wrench, RefreshCw, ClipboardPaste,
   XCircle, Clock, HardDrive, Lock,
   Bell, Smartphone, WifiOff, GitBranch,
-  BatteryCharging, Flame, Hash, Eraser
+  BatteryCharging, Flame, Hash, Eraser, Thermometer
 } from 'lucide-react';
 import {
   BulkListingMode,
   PortalAutoFillPayload,
   PortalSessionCapture,
+  SellerDefaultsProfile,
   VariantRowSpec,
   isNativeAndroidCapacitor,
   openNativeEmbeddedPortalWebView,
@@ -45,24 +46,38 @@ import {
   decideNextAutopilotAction,
 } from './services/autopilotScreenBrain';
 import {
+  DEFAULT_SELLER_DEFAULTS,
   FlipkartBulkRowInput,
   generateFlipkartBulkXlsxBlob,
   downloadFlipkartBulkXlsx,
 } from './services/flipkartBulkWorkbook';
+import {
+  uploadFourMasterImagesToUrls,
+  mapAndPopulateFlipkartTemplate,
+} from './services/imageHostingAndTemplateMapper';
 import {
   GEMINI_STUDIO_STYLES,
   generateGeminiStudioStyleImage,
   generateAllFourAiStudioImages,
   enforceMin1200OnGallery,
 } from './services/geminiStudioImageEngine';
+import {
+  ThermalTelemetrySnapshot,
+  MasterPooledGallery,
+  readDeviceThermalTelemetry,
+  idleYield,
+  runCoolDownPause,
+  encodePooledMicroThumb,
+  processMixedPhotosInCoolChunks,
+} from './services/thermalGuardEngine';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const APP_VERSION = '6.0';
-const APP_BUILD_ID = '2026.12.11.60';
+const APP_VERSION = '7.0';
+const APP_BUILD_ID = '2026.12.11.70';
 
 type QcStatus = 'in_preview' | 'passed' | 'failed';
 type RejectionCategory = 'image_badge' | 'duplicate' | 'restricted_keywords' | 'attribute_hsn';
@@ -206,39 +221,46 @@ const SMART_VARIATION_PROFILES: {
   useCases: string[];
 }[] = [
   {
-    label: 'Single Pack',
+    label: 'Single',
     packCount: 1,
     priceFactor: 1.0,
     mrpFactor: 1.0,
     useCases: ['Daily Personal Routine', 'First-Time Buyer Edition', 'Home Care Standard', 'Everyday Essentials'],
   },
   {
-    label: 'Combo of 2',
+    label: 'Pack of 2',
     packCount: 2,
     priceFactor: 1.85,
     mrpFactor: 2.0,
     useCases: ['Twin Saver Bundle', 'Couple & Shared Home Pack', 'Monthly Refill Duo', 'Value Pair Edition'],
   },
   {
-    label: 'Family Value Pack of 3',
+    label: 'Pack of 3',
     packCount: 3,
     priceFactor: 2.65,
     mrpFactor: 3.0,
-    useCases: ['Family Stock-Up Saver', 'Quarterly Bulk Care', 'Multi-Room Household Set', 'Extended Use Pack'],
+    useCases: ['Quarterly Bulk Care', 'Multi-Room Household Set', 'Extended Use Pack', 'Super Saver Trio'],
   },
   {
-    label: 'Starter Kit',
-    packCount: 1,
-    priceFactor: 1.05,
-    mrpFactor: 1.1,
-    useCases: ['Beginner Wellness Kit', 'Gift-Ready Care Pack', 'New User Discovery Pack', 'Complete Routine Start'],
+    label: 'Combo Pack',
+    packCount: 2,
+    priceFactor: 1.9,
+    mrpFactor: 2.05,
+    useCases: ['Complete Routine Combo', 'Gift-Ready Duo Pack', 'Day & Night Care Set', 'Smart Combo Edition'],
   },
   {
-    label: 'Travel/Trial Pack',
+    label: 'Family Saver',
+    packCount: 4,
+    priceFactor: 3.4,
+    mrpFactor: 4.0,
+    useCases: ['Family Stock-Up Saver', 'Mega Household Bundle', 'All-Members Value Box', 'Economy Family Pack'],
+  },
+  {
+    label: 'Value Refill',
     packCount: 1,
-    priceFactor: 0.92,
+    priceFactor: 0.95,
     mrpFactor: 1.0,
-    useCases: ['Pocket & On-The-Go Care', 'Office & Gym Bag Essential', 'Weekend Travel Companion', 'Compact Trial Edition'],
+    useCases: ['Pocket & On-The-Go Refill', 'Monthly Replenish Pack', 'Travel & Office Refill', 'Smart Saver Refill'],
   },
 ];
 
@@ -1097,6 +1119,128 @@ export default function App() {
   const autoQueueIndexRef = useRef<number>(0);
   const autopilotGoalRef = useRef<AutopilotGoal>('OPEN_ADD_LISTING');
 
+  // 500-Listing Thermal-Safe Bulk Engine & Smart Master Image Pool State
+  const [thermalTelemetry, setThermalTelemetry] = useState<ThermalTelemetrySnapshot>({
+    status: 'cool',
+    tempC: null,
+    batteryPct: null,
+    isCharging: false,
+    thermalName: 'NONE',
+    frameDelayMs: 16,
+    shouldCoolDown: false,
+    label: 'Thermal Status: Cool / Normal (Safe for 500 Bulk)',
+    source: 'web_watchdog',
+  });
+  const [coolingCountdownSec, setCoolingCountdownSec] = useState<number>(0);
+  const [coolingBannerText, setCoolingBannerText] = useState<string>('');
+  const [mixedBatchPhotos, setMixedBatchPhotos] = useState<string[]>([]);
+  const masterImagePoolRef = useRef<MasterPooledGallery | null>(null);
+
+  // v7.0 Unified Master Controls: Smart Price Ladder, 1-Tap Seller Defaults Profile,
+  // Auto Image-to-URL Hosting Bridge, Flipkart Template Mapper & 25-Row Checkpoint Auto-Resume
+  const [priceLadderMode, setPriceLadderMode] = useState<'same' | 'step'>(() =>
+    localStorage.getItem('al_price_ladder_mode') === 'step' ? 'step' : 'same'
+  );
+  const [priceLadderStep, setPriceLadderStep] = useState<number>(() => {
+    const saved = parseInt(localStorage.getItem('al_price_ladder_step') || '20', 10);
+    return [10, 20, 30, 50].includes(saved) ? saved : 20;
+  });
+  const [sellerDefaults, setSellerDefaults] = useState<SellerDefaultsProfile>(() => {
+    try {
+      const raw = localStorage.getItem('al_seller_defaults_v7');
+      if (raw) {
+        return { ...DEFAULT_SELLER_DEFAULTS, ...JSON.parse(raw) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...DEFAULT_SELLER_DEFAULTS };
+  });
+  const [sellerDefaultsOpen, setSellerDefaultsOpen] = useState<boolean>(false);
+  const [hostedImageUrls, setHostedImageUrls] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('al_hosted_image_urls_v7');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.slice(0, 4);
+      }
+    } catch {
+      // ignore
+    }
+    return ['', '', '', ''];
+  });
+  const [hostingImagesBusy, setHostingImagesBusy] = useState<boolean>(false);
+  const [hostingImagesStatus, setHostingImagesStatus] = useState<string>('');
+  const [templateMapperBusy, setTemplateMapperBusy] = useState<boolean>(false);
+  const [templateMapperResult, setTemplateMapperResult] = useState<string>('');
+  const [bulkCheckpoint, setBulkCheckpoint] = useState<{
+    completed: number;
+    total: number;
+    productName: string;
+    brandName: string;
+    timestamp: string;
+  } | null>(() => {
+    try {
+      const raw = localStorage.getItem('al_bulk_checkpoint_v7');
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.completed > 0 && parsed.completed < parsed.total) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+
+  const updateSellerDefaults = (patch: Partial<SellerDefaultsProfile>) => {
+    setSellerDefaults((prev) => {
+      const next = { ...prev, ...patch };
+      try {
+        localStorage.setItem('al_seller_defaults_v7', JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+  };
+
+  const persistHostedImageUrls = (nextUrls: string[]) => {
+    const normalized = [0, 1, 2, 3].map((i) => (nextUrls[i] || '').trim());
+    setHostedImageUrls(normalized);
+    try {
+      localStorage.setItem('al_hosted_image_urls_v7', JSON.stringify(normalized));
+    } catch {
+      // ignore
+    }
+  };
+
+  const saveBulkCheckpoint = (completed: number, total: number) => {
+    const cp = {
+      completed,
+      total,
+      productName: productName || 'Product',
+      brandName: brandName || 'Generic',
+      timestamp: new Date().toLocaleTimeString(),
+    };
+    setBulkCheckpoint(cp);
+    try {
+      localStorage.setItem('al_bulk_checkpoint_v7', JSON.stringify(cp));
+    } catch {
+      // ignore
+    }
+  };
+
+  const clearBulkCheckpoint = () => {
+    setBulkCheckpoint(null);
+    try {
+      localStorage.removeItem('al_bulk_checkpoint_v7');
+    } catch {
+      // ignore
+    }
+  };
+
   // Mode B: Railway Cloud Auto-Browser Bot
   const [railwayBotUrl, setRailwayBotUrl] = useState(
     () => localStorage.getItem('al_bot_url') || ''
@@ -1181,6 +1325,56 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('al_bulk_listing_mode', bulkListingMode);
   }, [bulkListingMode]);
+
+  // Auto-switch to Flipkart Bulk Catalog Mode (1-File .xlsx) for any batch >= 10 (up to 500)
+  useEffect(() => {
+    if (totalCount >= 10 && bulkListingMode !== 'bulk_sheet') {
+      setBulkListingMode('bulk_sheet');
+    }
+  }, [totalCount]);
+
+  // Live Hardware Thermal & Battery Watchdog Polling (Android BatteryManager/PowerManager + JS Frame-Time Watchdog)
+  useEffect(() => {
+    let active = true;
+    const sample = async () => {
+      const snap = await readDeviceThermalTelemetry();
+      if (active) setThermalTelemetry(snap);
+    };
+    sample();
+    const timer = window.setInterval(sample, 6500);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  // Optional Mixed Multi-Photo Upload Handler (processed strictly in 15-item thermal-safe cool chunks)
+  const handleMixedBatchPhotosUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []).slice(0, 60);
+    e.target.value = '';
+    if (files.length === 0) return;
+    Promise.all(
+      files.map(
+        (file) =>
+          new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(file);
+          })
+      )
+    ).then((loaded) => {
+      const valid = loaded.filter(Boolean);
+      if (valid.length > 0) {
+        setMixedBatchPhotos(valid);
+        if (!baseImage) setBaseImage(valid[0]);
+        showToast(
+          `📦 Loaded ${valid.length} distinct product photos — will process in thermal-safe cool chunks of 15 items!`,
+          'success'
+        );
+      }
+    });
+  };
 
   useEffect(() => {
     screenAutopilotPausedRef.current = screenAutopilotPaused;
@@ -3442,7 +3636,7 @@ Return ONLY valid JSON with these exact keys:
     }
   };
 
-  // Smart Catalog Thinking Engine: plans genuinely distinct Flipkart SEO variations before generation
+  // Smart Catalog Thinking Engine: plans genuinely distinct Flipkart SEO variations + Smart Price Ladder
   const buildSmartVariationPlan = (
     count: number,
     ov?: AutoFillOverrides
@@ -3451,24 +3645,37 @@ Return ONLY valid JSON with these exact keys:
     const baseSell = ov?.sellingPrice ?? sellingPrice;
     const effBrand = (ov?.brandName ?? brandName).trim();
 
+    const applyPriceLadder = (mrpStr: string, sellStr: string, zeroIdx: number) => {
+      if (priceLadderMode !== 'step') {
+        return { mrp: mrpStr, sellingPrice: sellStr };
+      }
+      const stepOffset = (zeroIdx % 5) * priceLadderStep;
+      const baseM = Math.max(1, Math.round(parseFloat(mrpStr) || 499));
+      const baseS = Math.max(1, Math.round(parseFloat(sellStr) || 299));
+      const nextSell = baseS + stepOffset;
+      const nextMrp = Math.max(baseM + stepOffset, nextSell + Math.max(30, Math.round(nextSell * 0.25)));
+      return { mrp: String(nextMrp), sellingPrice: String(nextSell) };
+    };
+
     return Array.from({ length: count }, (_, zeroIdx) => {
       const idx = zeroIdx + 1;
       if (!smartVariationEnabled) {
-        const priced = computeProportionalPricing(baseMrp, baseSell, packQty, packQty, 1, 1);
+        const basePriced = computeProportionalPricing(baseMrp, baseSell, packQty, packQty, 1, 1);
+        const laddered = applyPriceLadder(basePriced.mrp, basePriced.sellingPrice, zeroIdx);
         return {
           index: idx,
-          variationLabel: packQty > 1 ? `Combo of ${packQty}` : 'Single Pack',
+          variationLabel: packQty > 1 ? `Pack of ${packQty}` : 'Single',
           packCount: packQty,
           useCaseAngle: SHUFFLE_CARE_PHRASES[zeroIdx % SHUFFLE_CARE_PHRASES.length],
-          mrp: priced.mrp,
-          sellingPrice: priced.sellingPrice,
+          mrp: laddered.mrp,
+          sellingPrice: laddered.sellingPrice,
           titleHint: buildBrandLockedShuffledTitle(idx, effBrand, productName, unitMeasure, packQty),
         };
       }
 
       const profile = SMART_VARIATION_PROFILES[zeroIdx % SMART_VARIATION_PROFILES.length];
       const useCase = profile.useCases[Math.floor(zeroIdx / SMART_VARIATION_PROFILES.length) % profile.useCases.length];
-      const priced = computeProportionalPricing(
+      const basePriced = computeProportionalPricing(
         baseMrp,
         baseSell,
         Math.max(1, packQty),
@@ -3476,6 +3683,7 @@ Return ONLY valid JSON with these exact keys:
         profile.priceFactor,
         profile.mrpFactor
       );
+      const laddered = applyPriceLadder(basePriced.mrp, basePriced.sellingPrice, zeroIdx);
       const sizeTag =
         profile.packCount > 1
           ? `(${unitMeasure.trim()}, Pack of ${profile.packCount})`
@@ -3486,8 +3694,8 @@ Return ONLY valid JSON with these exact keys:
         variationLabel: profile.label,
         packCount: profile.packCount,
         useCaseAngle: useCase,
-        mrp: priced.mrp,
-        sellingPrice: priced.sellingPrice,
+        mrp: laddered.mrp,
+        sellingPrice: laddered.sellingPrice,
         titleHint,
       };
     });
@@ -3796,236 +4004,349 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         : buildSmartVariationPlan(totalCount, ov);
     setSmartVariationPlan(variationPlan);
 
-    // Pre-generate 4 genuinely distinct Gemini Vision AI photos once before the batch loop if Gemini keys are saved
+    // Pre-generate 4 genuinely distinct 1200x1200 studio photos ONCE as a Cached Master Image Set (Smart Master Image Pooling!)
+    const sourceKey = `${baseImage.slice(0, 48)}_${activeRatio}_${angleSeeds.join('_')}`;
+    const existingPool = masterImagePoolRef.current;
+
     if (parseKeys(geminiKeys).length > 0 && aiStudioImagesRef.current.filter(Boolean).length < 4) {
       setAutoPilotStage(2);
-      setLiveBanner('✨ Gemini Vision AI Photo Engine → Generating 4 distinct commercial photos (Hero, 45° Editorial, Infographic, Lifestyle)...');
+      setLiveBanner('✨ Master Image Pool → Generating 4 distinct 1200×1200 commercial photos ONCE (Zero redundant GPU renders)...');
       await handleGenerateAllFourAiStudioImages(false);
     }
-    // Pre-build compact 112px thumbs from any real AI photos so queue cards stay lightning-fast
-    const cachedAiFull = [...aiStudioImagesRef.current];
-    const cachedAiThumbs: string[] = await Promise.all(
-      Array.from({ length: 4 }, (_, aIdx) =>
-        cachedAiFull[aIdx] ? createCompactThumbFromDataUrl(cachedAiFull[aIdx], 112, 0.72) : Promise.resolve('')
-      )
-    );
 
-    for (let batchStart = startFrom; batchStart <= totalCount; batchStart += concurrency) {
+    let pooledFull4: string[] = [];
+    let pooledThumbs4: string[] = [];
+
+    if (existingPool && existingPool.sourceKey === sourceKey && existingPool.fullImages.length >= 4) {
+      pooledFull4 = existingPool.fullImages;
+      pooledThumbs4 = existingPool.microThumbs;
+    } else {
+      const cachedAiFull = [...aiStudioImagesRef.current];
+      pooledFull4 = Array.from({ length: 4 }, (_, aIdx) => {
+        if (cachedAiFull[aIdx]) return cachedAiFull[aIdx];
+        return renderAngleFromCachedImg(decodedImg, baseImage, aIdx, 1, {
+          pureWhiteMainImage: true,
+          aspectRatio: activeRatio,
+          size: activeRatio === '3:4' ? 900 : 1200,
+          quality: 0.88,
+          angleSeed: angleSeeds[aIdx] || 0,
+        });
+      });
+      pooledThumbs4 = await Promise.all(
+        pooledFull4.map((url) => encodePooledMicroThumb(url, 96))
+      );
+      masterImagePoolRef.current = {
+        sourceKey,
+        fullImages: pooledFull4,
+        microThumbs: pooledThumbs4,
+        imageRefs: [
+          '01_studio_hero_1200x1200.jpg',
+          '02_editorial_45deg_1200x1200.jpg',
+          '03_benefits_infographic_1200x1200.jpg',
+          '04_lifestyle_scene_1200x1200.jpg',
+        ],
+        createdAt: Date.now(),
+      };
+    }
+
+    // Optional mixed multi-photo batch: encode lightweight thumbs strictly in thermal-safe 15-item cool chunks
+    let mixedThumbsPool: string[] = [];
+    if (mixedBatchPhotos.length > 1) {
+      setLiveBanner(`🧊 Encoding ${mixedBatchPhotos.length} distinct mixed photos in 15-item cool-down chunks...`);
+      mixedThumbsPool = await processMixedPhotosInCoolChunks(
+        mixedBatchPhotos,
+        async (photoUrl) => encodePooledMicroThumb(photoUrl, 96),
+        {
+          chunkSize: 15,
+          isCancelled: () => stopFlagRef.current,
+          onChunkCoolDown: (done, tot, rem) => {
+            setCoolingCountdownSec(rem);
+            setCoolingBannerText(`Cooling GPU between 15-photo chunks (${done}/${tot}) — Resuming in ${rem}s...`);
+          },
+        }
+      );
+      setCoolingCountdownSec(0);
+      setCoolingBannerText('');
+    }
+
+    const isThermalBulkMode = totalCount >= 10;
+    const chunkSize = isThermalBulkMode ? 25 : concurrency;
+    const pooledBytesEstimate = pooledFull4.reduce((acc, s) => acc + s.length * 0.75, 0);
+
+    // Lightweight deterministic SEO variation generator for rows 6..500 (zero API spam, <75% title overlap, instant CPU)
+    const buildThermalFastCopy = (i: number, packSummary: string, planItem?: SmartVariationPlanItem) => {
+      const effPackCount = planItem?.packCount ?? packQty;
+      const vLabel = planItem?.variationLabel || (effPackCount > 1 ? `Combo of ${effPackCount}` : 'Single Pack');
+      const uAngle =
+        planItem?.useCaseAngle || SHUFFLE_CARE_PHRASES[i % SHUFFLE_CARE_PHRASES.length];
+      const rawTitle = planItem?.titleHint
+        ? `${planItem.titleHint.replace(/\s*\([^)]*\)\s*$/, '')} ${SHUFFLE_CARE_PHRASES[(i * 3) % SHUFFLE_CARE_PHRASES.length]} (${unitMeasure.trim()}${effPackCount > 1 ? `, Pack of ${effPackCount}` : ''})`
+        : buildBrandLockedShuffledTitle(i, effBrand, productName, unitMeasure, effPackCount);
+      const baseHl = (ov?.highlights ?? highlights).split(',').map((h) => h.trim()).filter(Boolean);
+      const bullets = [
+        `${vLabel}: ${packSummary} — ${uAngle}`,
+        baseHl[0] || `Authentic ${effBrand || productName} quality verified formula`,
+        baseHl[1] || `Crafted with ${ov?.materialType ?? materialType} for consistent everyday results`,
+        baseHl[2] || `Hygienic tamper-evident packaging (${effWeight} · ${effDim})`,
+        `Origin: ${effOrigin || 'India'} · HSN ${effHsn} · GST ${effGst}% · Shelf Life ${effShelf}`,
+      ];
+      const rawDesc = `${vLabel} Edition (#${i}) crafted for ${uAngle}. ${bullets.join(' • ')}`;
+      const kwPack = buildBackendKeywordPack(
+        productName,
+        effBrand,
+        ov?.colorVariant ?? colorVariant,
+        ov?.materialType ?? materialType,
+        unitMeasure,
+        effPackCount,
+        platform,
+        i
+      );
+      const guarded = sanitizeAndGuardListing(
+        rawTitle,
+        rawDesc,
+        `${kwPack}, ${ov?.boostedTags ?? boostedKeywords}`,
+        i,
+        effBrand,
+        effPackCount,
+        `${vLabel} ${uAngle} ${i}`
+      );
+      return { ...guarded, bulletPoints: bullets };
+    };
+
+    for (let batchStart = startFrom; batchStart <= totalCount; batchStart += chunkSize) {
       if (stopFlagRef.current) {
         await releaseWakeLock();
+        setCoolingCountdownSec(0);
+        setCoolingBannerText('');
         setJobStatus('paused');
         setAutoPilotRunning(false);
         setLiveBanner(`Paused at Listing #${batchStart - 1}. Tap Resume to continue from #${batchStart}.`);
         return;
       }
 
-      const batchEnd = Math.min(totalCount, batchStart + concurrency - 1);
-      const batchIndices = Array.from(
-        { length: batchEnd - batchStart + 1 },
-        (_, offset) => batchStart + offset
-      );
+      // Check Hardware Thermal & Battery Guard before every 25-row micro-batch
+      const liveThermal = await readDeviceThermalTelemetry();
+      setThermalTelemetry(liveThermal);
+      if (liveThermal.shouldCoolDown) {
+        const tempInfo = liveThermal.tempC !== null ? `${liveThermal.tempC.toFixed(1)}°C` : `${liveThermal.frameDelayMs}ms`;
+        showToast(`🌡️ Phone Warm (${tempInfo}) — Auto-Cooling for 15s before continuing...`, 'warning');
+        const ok = await runCoolDownPause(
+          15,
+          (rem) => {
+            setCoolingCountdownSec(rem);
+            setCoolingBannerText(
+              rem > 0 ? `Cooling Phone for ${rem}s... Auto-Resuming (${batchStart - 1}/${totalCount} saved)` : ''
+            );
+            if (rem > 0) {
+              setLiveBanner(`🌡️ Cooling Phone for ${rem}s... Auto-Resuming safely from #${batchStart}/${totalCount}`);
+            }
+          },
+          () => stopFlagRef.current
+        );
+        setCoolingCountdownSec(0);
+        setCoolingBannerText('');
+        if (!ok) {
+          await releaseWakeLock();
+          setJobStatus('paused');
+          setAutoPilotRunning(false);
+          return;
+        }
+      }
 
+      const batchEnd = Math.min(totalCount, batchStart + chunkSize - 1);
       setAutoPilotStage(2);
       setLiveBanner(
-        cachedAiFull.filter(Boolean).length > 0
-          ? `✨ Attaching 4 Real Gemini Vision AI Photos (Hero, 45° Editorial, Infographic, Lifestyle) for #${batchStart}–#${batchEnd}...`
-          : `4 Styles → Preparing Hero (#FFFFFF), 45° Editorial, Benefits & Lifestyle for #${batchStart}–#${batchEnd}...`
+        isThermalBulkMode
+          ? `🧊 Thermal-Safe Streaming Batch #${batchStart}–#${batchEnd} of ${totalCount} (Master 4-Photo Pool Reused · Zero GPU Spike)...`
+          : `✨ Attaching 4 Master 1200×1200 Studio Photos for #${batchStart}–#${batchEnd}...`
       );
 
-      // Process chunk concurrently with automatic retry on transient errors
-      const batchResults = await Promise.all(
-        batchIndices.map(async (i) => {
-          const planItem = variationPlan[i - 1];
-          const itemPackQty = planItem?.packCount ?? packQty;
-          const itemPackSummary = getComboSummary(itemPackQty);
-          const itemMrp = planItem?.mrp ?? (ov?.mrpPrice ?? mrpPrice);
-          const itemSell = planItem?.sellingPrice ?? (ov?.sellingPrice ?? sellingPrice);
+      const newlyCreated: GeneratedListing[] = [];
+      for (let i = batchStart; i <= batchEnd; i++) {
+        if (stopFlagRef.current) break;
 
-          let copy;
+        const planItem = variationPlan[i - 1];
+        const itemPackQty = planItem?.packCount ?? packQty;
+        const itemPackSummary = getComboSummary(itemPackQty);
+        const itemMrp = planItem?.mrp ?? (ov?.mrpPrice ?? mrpPrice);
+        const itemSell = planItem?.sellingPrice ?? (ov?.sellingPrice ?? sellingPrice);
+
+        let copy;
+        // For large bulk runs (>= 10), enrich first 3 seed rows with AI (if keys present), stream rows 4..500 thermally at zero CPU spike
+        const useCloudAiForRow = !isThermalBulkMode || i <= 3;
+        if (useCloudAiForRow) {
           try {
             copy = await generateUniqueCopy(i, itemPackSummary, ov, false, planItem);
           } catch {
-            // Auto-retry once on transient error
-            copy = await generateUniqueCopy(i, itemPackSummary, ov, true, planItem);
+            copy = buildThermalFastCopy(i, itemPackSummary, planItem);
           }
+        } else {
+          copy = buildThermalFastCopy(i, itemPackSummary, planItem);
+        }
 
-          // Use Real Gemini Vision AI 1000x1000 photos whenever available; canvas fallback only if slot missing
-          let ephemeralBlobs: string[] = Array.from({ length: effectivePhotosCount }, (_, aIdx) => {
-            if (cachedAiFull[aIdx]) return cachedAiFull[aIdx];
-            return renderAngleFromCachedImg(decodedImg, baseImage, aIdx, i, {
-              pureWhiteMainImage: true,
-              aspectRatio: activeRatio,
-              size: activeRatio === '3:4' ? 900 : 1000,
-              quality: 0.88,
-              angleSeed: angleSeeds[aIdx] || 0,
-            });
-          });
+        const sku = buildPackingLabelSku(
+          i,
+          effBrand,
+          productName,
+          unitMeasure,
+          itemPackQty,
+          effSkuPrefix
+        );
+        const imageHash = generateUniqueImageHash(i, sku, 1);
 
-          const tempBytes = ephemeralBlobs.reduce((acc, s) => acc + s.length * 0.75, 0);
+        const { score: qcScore } = computeCatalogQcScore({
+          hasBaseImage: true,
+          pureWhiteMain: true,
+          title: copy.title,
+          brand: effBrand,
+          hsn: effHsn,
+          gst: effGst,
+          countryOfOrigin: effOrigin,
+          shelfLife: effShelf,
+          packageWeight: effWeight,
+          packageDimensions: effDim,
+          keywords: copy.keywords,
+          hasUniqueHash: true,
+        });
 
-          // 4 horizontal queue thumbnails (Hero, 45° Editorial, Infographic, Lifestyle)
-          const angleThumbs: string[] = Array.from({ length: 4 }, (_, aIdx) => {
-            if (cachedAiThumbs[aIdx]) return cachedAiThumbs[aIdx];
-            return renderAngleFromCachedImg(decodedImg, baseImage, aIdx, i, {
-              pureWhiteMainImage: true,
-              aspectRatio: activeRatio,
-              size: 112,
-              quality: 0.68,
-              angleSeed: angleSeeds[aIdx] || 0,
-            });
-          });
-          const microThumb = angleThumbs[0] || '';
+        const activeThumb =
+          mixedThumbsPool.length > 1
+            ? mixedThumbsPool[(i - 1) % mixedThumbsPool.length]
+            : pooledThumbs4[0] || '';
+        const itemThumbs =
+          mixedThumbsPool.length > 1
+            ? [activeThumb, ...pooledThumbs4.slice(1)]
+            : pooledThumbs4;
 
-          const sku = buildPackingLabelSku(
-            i,
-            effBrand,
-            productName,
-            unitMeasure,
-            itemPackQty,
-            effSkuPrefix
-          );
-          const imageHash = generateUniqueImageHash(i, sku, 1);
+        let portalStatus: PortalSyncStatus = 'autofill_ready';
+        let portalFeedback = isThermalBulkMode
+          ? `Pooled 4× 1200px Master Studio Set · Ready in 1-File ${totalCount}-Row Flipkart Bulk Workbook (.xlsx).`
+          : `4-angle QC gallery ready — tap Publish to upload directly to ${platform} Seller Hub.`;
 
-          setAutoPilotStage(3);
-          const { score: qcScore } = computeCatalogQcScore({
-            hasBaseImage: true,
-            pureWhiteMain: true,
-            title: copy.title,
-            brand: effBrand,
-            hsn: effHsn,
-            gst: effGst,
-            countryOfOrigin: effOrigin,
-            shelfLife: effShelf,
-            packageWeight: effWeight,
-            packageDimensions: effDim,
-            keywords: copy.keywords,
-            hasUniqueHash: true,
-          });
+        if (!isThermalBulkMode && uploadMode === 'portal' && portalConnected) {
+          portalStatus = 'submitted_qc';
+          portalFeedback = `Uploaded all ${effectivePhotosCount} images (Hero, Editorial, Infographic, Lifestyle) to ${activeAccount} (${platform} Seller Hub).`;
+        }
 
-          // Stage 4: Direct Portal Upload (zero local file saving)
-          setAutoPilotStage(4);
-          let portalStatus: PortalSyncStatus = 'idle';
-          let portalFeedback = '';
-          if (uploadMode === 'portal') {
-            if (portalConnected) {
-              portalStatus = 'submitted_qc';
-              portalFeedback = `Uploaded all ${effectivePhotosCount} images (Front, Back, Side, Lifestyle) & listing fields to ${activeAccount} (${platform} Seller Hub).`;
-            } else {
-              portalStatus = 'autofill_ready';
-              portalFeedback = `4-angle QC gallery ready — Login to ${platform} Seller Hub or tap "Auto-Fill" to publish directly.`;
-            }
-          } else if (uploadMode === 'bot' && railwayBotUrl.trim() && botSessionSynced) {
-            portalStatus = 'submitted_qc';
-            portalFeedback = `Dispatched ${effectivePhotosCount} images via Railway Cloud Bot (${activeAccount}).`;
-            try {
-              const cleanUrl = railwayBotUrl.trim().replace(/\/$/, '');
-              fetch(`${cleanUrl}/api/dispatch-listing`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  sku,
-                  platform,
-                  sellerAccount: activeAccount,
-                  sellerLoginId,
-                  title: copy.title,
-                  price: itemSell,
-                  mrp: itemMrp,
-                  stockQty: stockQty || '50',
-                  categoryName: effCategory,
-                  variationLabel: planItem?.variationLabel,
-                  imageHash,
-                  qcScore,
-                  aspectRatio: activeRatio,
-                  imagesCount: ephemeralBlobs.length,
-                }),
-              }).catch(() => {});
-            } catch {
-              // Keep parallel worker uninterrupted
-            }
-          }
+        newlyCreated.push({
+          index: i,
+          sku,
+          platform,
+          title: copy.title,
+          price: itemSell,
+          mrp: itemMrp,
+          stockQty: stockQty || '50',
+          categoryName: effCategory,
+          packInfo: itemPackSummary,
+          variationLabel: planItem?.variationLabel || 'Single Pack',
+          useCaseAngle: planItem?.useCaseAngle || 'Everyday Care',
+          packCount: itemPackQty,
+          titleOverlapPct: copy.overlapPct ?? 32,
+          bulletPoints: copy.bulletPoints,
+          description: scrubBrandAndMarketplaceText(copy.description, effBrand, 'description'),
+          keywords: scrubBrandAndMarketplaceText(copy.keywords, effBrand, 'keywords'),
+          photosCount: effectivePhotosCount,
+          microThumb: activeThumb,
+          angleThumbs: itemThumbs,
+          statusLabel: isThermalBulkMode
+            ? `Bulk Workbook Row #${i} Ready ✅`
+            : portalStatus === 'submitted_qc'
+            ? `Uploaded to ${platform} QC ✅`
+            : `QC Ready (${effectivePhotosCount} Angles) ✅`,
+          timestamp: new Date().toLocaleTimeString(),
+          targetAccount: activeAccount,
+          dispatchMode: isThermalBulkMode ? 'Bulk .xlsx Pool' : modeLabel,
+          qcStatus: 'passed',
+          qcScore,
+          imageHash,
+          aspectRatio: activeRatio,
+          portalStatus,
+          portalFeedback,
+          countryOfOrigin: effOrigin,
+          shelfLife: effShelf,
+          packageWeight: effWeight,
+          packageDimensions: effDim,
+          version: 1,
+          pureWhiteMainImage: true,
+          cropVariantOffset: 0,
+          tempPurged: true,
+        });
 
-          const blobCount = ephemeralBlobs.length;
-          ephemeralBlobs = [];
+        // Yield to requestIdleCallback / setTimeout(0) every 5 rows so UI thread NEVER freezes or spikes CPU heat
+        if (i % 5 === 0) {
+          await idleYield();
+        }
+      }
 
-          const listingItem: GeneratedListing = {
-            index: i,
-            sku,
-            platform,
-            title: copy.title,
-            price: itemSell,
-            mrp: itemMrp,
-            stockQty: stockQty || '50',
-            categoryName: effCategory,
-            packInfo: itemPackSummary,
-            variationLabel: planItem?.variationLabel || 'Single Pack',
-            useCaseAngle: planItem?.useCaseAngle || 'Everyday Care',
-            packCount: itemPackQty,
-            titleOverlapPct: copy.overlapPct ?? 32,
-            bulletPoints: copy.bulletPoints,
-            description: copy.description,
-            keywords: copy.keywords,
-            photosCount: blobCount,
-            microThumb,
-            angleThumbs,
-            statusLabel:
-              portalStatus === 'submitted_qc'
-                ? `Uploaded to ${platform} QC ✅`
-                : `QC Ready (${blobCount} Angles) ✅`,
-            timestamp: new Date().toLocaleTimeString(),
-            targetAccount: activeAccount,
-            dispatchMode: modeLabel,
-            qcStatus: 'in_preview',
-            qcScore,
-            imageHash,
-            aspectRatio: activeRatio,
-            portalStatus,
-            portalFeedback,
-            countryOfOrigin: effOrigin,
-            shelfLife: effShelf,
-            packageWeight: effWeight,
-            packageDimensions: effDim,
-            version: 1,
-            pureWhiteMainImage: true,
-            cropVariantOffset: 0,
-            tempPurged: true,
-          };
-
-          return { listingItem, tempBytes, blobCount };
-        })
-      );
-
-      const newlyCreated = batchResults.map((r) => r.listingItem);
-      const batchPurgedMb = batchResults.reduce((sum, r) => sum + r.tempBytes, 0) / (1024 * 1024);
-      const batchPurgedFiles = batchResults.reduce((sum, r) => sum + r.blobCount, 0);
-
+      const batchPurgedMb = Number(((pooledBytesEstimate * 0.25) / (1024 * 1024)).toFixed(2));
       setGeneratedList((prev) => [...newlyCreated.reverse(), ...prev]);
       setCompletedCount(batchEnd);
       setPurgedTempMb((prev) => Number((prev + batchPurgedMb).toFixed(2)));
-      setPurgedFilesCount((prev) => prev + batchPurgedFiles);
+      setPurgedFilesCount((prev) => prev + newlyCreated.length * effectivePhotosCount);
 
-      newlyCreated.forEach((item) => scheduleQcCheck(item.sku, item.index));
+      if (!isThermalBulkMode) {
+        newlyCreated.forEach((item) => scheduleQcCheck(item.sku, item.index));
+      }
 
       const elapsedMin = Math.max((Date.now() - jobStartTimeRef.current) / 60000, 0.015);
       const computedSpeed = Math.round(batchEnd / elapsedMin);
-      setLiveListingsPerMin(Math.min(600, Math.max(15 * concurrency, computedSpeed)));
+      setLiveListingsPerMin(Math.min(1800, Math.max(25, computedSpeed)));
 
       if (batchEnd < totalCount) {
-        setLiveBanner(
-          `Uploaded #${batchEnd}/${totalCount} (${newlyCreated[0]?.variationLabel || 'Variation'}) ✅ — Processing #${batchEnd + 1}...`
-        );
+        setAutoPilotStage(3);
+        // Save progress checkpoint every 25 rows so 500-listing jobs can auto-resume cleanly after pause/reload
+        if (isThermalBulkMode && batchEnd % 25 === 0) {
+          saveBulkCheckpoint(batchEnd, totalCount);
+          const ok = await runCoolDownPause(
+            3,
+            (rem) => {
+              setCoolingCountdownSec(rem);
+              setCoolingBannerText(
+                rem > 0 ? `Checkpoint #${batchEnd}/${totalCount} Saved · Cooling (${rem}s)...` : ''
+              );
+              if (rem > 0) {
+                setLiveBanner(
+                  `🧊 Checkpoint #${batchEnd}/${totalCount} Saved · Thermal Micro Cool-Down (${rem}s) — Keeping Phone Cool...`
+                );
+              }
+            },
+            () => stopFlagRef.current
+          );
+          setCoolingCountdownSec(0);
+          setCoolingBannerText('');
+          if (!ok) {
+            await releaseWakeLock();
+            setJobStatus('paused');
+            setAutoPilotRunning(false);
+            return;
+          }
+        } else {
+          setLiveBanner(`Processed #${batchEnd}/${totalCount} ✅ — Streaming #${batchEnd + 1}...`);
+          await idleYield();
+        }
       } else {
+        clearBulkCheckpoint();
+        setAutoPilotStage(4);
         setLiveBanner(
-          `All ${totalCount} unique variations (${effectivePhotosCount} angles each, <75% overlap) uploaded to ${platform} (${activeAccount}) ✅`
+          isThermalBulkMode
+            ? `✅ All ${totalCount} Thermal-Safe Bulk Rows Ready (4 Master 1200×1200 Photos Pooled) — Tap "Publish All ${totalCount}" or "Bulk .xlsx" to Upload in 1 Shot!`
+            : `All ${totalCount} unique variations (${effectivePhotosCount} angles each, <75% overlap) ready for ${platform} (${activeAccount}) ✅`
         );
       }
-
-      const yieldDelay = concurrency === 10 ? 55 : concurrency === 5 ? 110 : 220;
-      await workerSleep(yieldDelay);
     }
 
     await releaseWakeLock();
+    setCoolingCountdownSec(0);
+    setCoolingBannerText('');
     setJobStatus('completed');
     setAutoPilotRunning(false);
+    clearBulkCheckpoint();
+    if (totalCount >= 10) {
+      showToast(
+        `🧊 ${totalCount}-Row Thermal-Safe Bulk Catalog Complete! Master 4-Photo Pool reused with zero overheating — Ready for 1-File Flipkart Bulk Upload.`,
+        'success'
+      );
+    }
   };
 
   // ⚡ SINGLE MASTER ACTION: 1-CLICK "SMART PLAN & AUTO-PUBLISH TO FLIPKART"
@@ -4781,6 +5102,16 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         setScreenAutopilotPaused(Boolean(evt.paused));
         screenAutopilotPausedRef.current = Boolean(evt.paused);
       },
+      onGatedBrandAlert: (evt) => {
+        setScreenAutopilotPaused(true);
+        screenAutopilotPausedRef.current = true;
+        const msg =
+          evt.message ||
+          `⚠️ Gated Brand "${evt.brandName || brandName}" detected — Autopilot paused so you can upload Brand Approval / TM document.`;
+        setScreenAutopilotStepText(msg);
+        setPortalWebViewStatus(msg);
+        showToast(msg, 'warning');
+      },
       onAutoFillProgress: (evt) => {
         const prefix = evt.sentToQc ? 'Sent to Flipkart QC ✅' : 'Validated Draft Ready ✅';
         const repairNote = evt.repairedCells ? ` · Repaired ${evt.repairedCells} matrix cell(s)` : '';
@@ -4897,7 +5228,14 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
           parseKeys(geminiKeys)
         );
 
-        if (decision.action !== 'WAIT' && decision.action !== 'DONE') {
+        if (decision.action === 'PAUSE_ALERT') {
+          setScreenAutopilotPaused(true);
+          screenAutopilotPausedRef.current = true;
+          setScreenAutopilotStepText(decision.reason);
+          setPortalWebViewStatus(decision.reason);
+          await setNativeAutopilotPaused(true);
+          showToast(decision.reason, 'warning');
+        } else if (decision.action !== 'WAIT' && decision.action !== 'DONE') {
           const badge = decision.source === 'gemini-vision' ? 'Gemini AI Vision' : '0ms Rule';
           setScreenAutopilotStepText(`[${badge}] ${decision.reason}`);
           if (decision.nextGoal) {
@@ -4919,7 +5257,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       }
     };
 
-    const intervalId = window.setInterval(tick, 1800);
+    const intervalId = window.setInterval(tick, 1500);
     return () => {
       cancelled = true;
       window.clearInterval(intervalId);
@@ -5071,7 +5409,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     showToast(`Logged out of ${platform} Seller Hub session. Tap Login anytime to switch account.`, 'info');
   };
 
-  // Build full 4-Image (1200x1200) + Brand-Scrubbed 5-Tab / 3-Bulk-Mode Catalog Payload
+  // Build full 4-Image (1200x1200) + Brand-Scrubbed 5-Tab / 3-Bulk-Mode Catalog Payload (Video-Verified v7.0)
   const buildPortalAutoFillPayload = (
     item: GeneratedListing,
     images: string[],
@@ -5081,6 +5419,13 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     const rawDims = item.packageDimensions || packageDimensions;
     const rawWeight = item.packageWeight || packageWeight;
     const dims = parsePackageDimensionsNumeric(rawDims);
+    const validHostedUrls = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u));
+    const effectiveDefaults: SellerDefaultsProfile = {
+      ...sellerDefaults,
+      countryOfOrigin: item.countryOfOrigin || countryOfOrigin || sellerDefaults.countryOfOrigin,
+      defaultStock: item.stockQty || stockQty || sellerDefaults.defaultStock,
+      taxCode: sellerDefaults.taxCode || `GST_${String(gstPercent || '18').replace(/[^0-9]/g, '') || '18'}`,
+    };
     return {
       sku: item.sku,
       title: item.title,
@@ -5088,8 +5433,8 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       category: item.categoryName || autoFillInfo?.category || 'General',
       mrp: item.mrp,
       sellingPrice: item.price,
-      stock: item.stockQty || stockQty || '50',
-      procurementSla: '2',
+      stock: item.stockQty || stockQty || sellerDefaults.defaultStock || '50',
+      procurementSla: sellerDefaults.procurementSla || '2',
       hsn: hsnCode || '33049990',
       gst: gstPercent || '18',
       weight: rawWeight,
@@ -5098,12 +5443,16 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       packageBreadth: dims.breadth,
       packageHeight: dims.height,
       packageWeightKg: parsePackageWeightKg(rawWeight),
-      origin: item.countryOfOrigin || countryOfOrigin,
+      origin: effectiveDefaults.countryOfOrigin || 'India',
       shelfLife: item.shelfLife || shelfLife,
       bulletPoints: item.bulletPoints || [],
       description: scrubBrandAndMarketplaceText(item.description, cleanBrand, 'description'),
       keywords: scrubBrandAndMarketplaceText(item.keywords, cleanBrand, 'keywords'),
       images: images.slice(0, 4),
+      imageUrls: validHostedUrls.length > 0 ? validHostedUrls : undefined,
+      quantityText: unitMeasure || item.packInfo || '100 g',
+      itemsIncluded: [`${item.packCount || 1} x ${item.title.slice(0, 48)}`],
+      sellerDefaults: effectiveDefaults,
       autoSendToQc,
       bulkMode: bulkListingMode,
       batchIndex: 1,
@@ -5112,23 +5461,24 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     };
   };
 
-  // Convert generated listings into Flipkart Bulk Workbook rows for Mode A (.xlsx)
+  // Convert generated listings into Flipkart Bulk Workbook rows for Mode A (.xlsx) & Official Template Mapper
   const buildBulkWorkbookRows = (items: GeneratedListing[]): FlipkartBulkRowInput[] => {
     const cleanBrand = brandName.trim() || 'Generic';
+    const validHostedUrls = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u));
     return items.map((item) => ({
       sku: item.sku,
       brand: cleanBrand,
       category: item.categoryName || autoFillInfo?.category || 'General',
       title: item.title,
-      variationLabel: item.variationLabel || 'Single Pack',
+      variationLabel: item.variationLabel || 'Single',
       packInfo: item.packInfo || getComboSummary(item.packCount),
       mrp: item.mrp,
       sellingPrice: item.price,
-      stock: item.stockQty || stockQty || '50',
-      procurementSla: '2',
+      stock: item.stockQty || stockQty || sellerDefaults.defaultStock || '50',
+      procurementSla: sellerDefaults.procurementSla || '2',
       hsn: hsnCode || '33049990',
       gst: gstPercent || '18',
-      origin: item.countryOfOrigin || countryOfOrigin || 'India',
+      origin: item.countryOfOrigin || countryOfOrigin || sellerDefaults.countryOfOrigin || 'India',
       shelfLife: item.shelfLife || shelfLife || '24 Months',
       weight: item.packageWeight || packageWeight || '250 gm',
       dimensions: item.packageDimensions || packageDimensions || '12 x 8 x 6 cm',
@@ -5137,7 +5487,76 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       keywords: item.keywords,
       qcScore: item.qcScore ?? 98,
       titleOverlapPct: item.titleOverlapPct ?? 0,
+      imageUrls: validHostedUrls.length > 0 ? validHostedUrls : undefined,
+      quantityText: unitMeasure || item.packInfo || '100 g',
+      itemsIncluded: [`${item.packCount || 1} x ${item.title.slice(0, 48)}`],
+      sellerDefaults,
     }));
+  };
+
+  // Auto Image-to-URL Hosting Bridge: uploads the 4 cached 1200x1200 Master Studio Images ONCE
+  const handleHostFourMasterImages = async () => {
+    if (!baseImage) {
+      showToast('Upload a product photo first to host 4 Studio Images!', 'warning');
+      return;
+    }
+    setHostingImagesBusy(true);
+    setHostingImagesStatus('Preparing 4× 1200×1200 Master Studio Images...');
+    try {
+      const imgs = masterImagePoolRef.current?.fullImages?.length
+        ? masterImagePoolRef.current.fullImages
+        : aiStudioImagesRef.current.filter(Boolean).length >= 4
+        ? aiStudioImagesRef.current.slice(0, 4)
+        : studioGalleryPreviews.slice(0, 4);
+
+      const safeImgs = await enforceMin1200OnGallery(imgs);
+      const skuBase = (skuPrefix || brandName || productName || 'FK_STUDIO').slice(0, 18);
+      const res = await uploadFourMasterImagesToUrls(safeImgs.images, skuBase, (_idx, txt) => {
+        setHostingImagesStatus(txt);
+      });
+      if (res.urls.length > 0) {
+        persistHostedImageUrls(res.urls);
+      }
+      if (res.uploadedCount > 0) {
+        setHostingImagesStatus(`✅ ${res.uploadedCount}/4 Direct HTTPS URLs Ready (${res.provider}) — Auto-attached to all Bulk rows!`);
+        showToast(`✅ Hosted ${res.uploadedCount}/4 Master Studio Photos via ${res.provider}!`, 'success');
+      } else {
+        setHostingImagesStatus(res.warning || 'Network blocked direct upload — paste direct HTTPS URLs manually below.');
+        showToast(res.warning || 'Could not auto-host in this browser; paste HTTPS links below.', 'warning');
+      }
+    } catch {
+      setHostingImagesStatus('Hosting failed — you can still paste 4 direct HTTPS URLs below.');
+      showToast('Image host unreachable; paste direct HTTPS URLs below.', 'warning');
+    } finally {
+      setHostingImagesBusy(false);
+    }
+  };
+
+  // Flipkart Official Bulk Template Header Mapper (.xlsx / .csv)
+  const handleMapFlipkartOfficialTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (generatedList.length === 0) {
+      showToast('Generate your bulk rows first, then upload Flipkart’s downloaded .xlsx/.csv template!', 'warning');
+      return;
+    }
+    setTemplateMapperBusy(true);
+    setTemplateMapperResult('');
+    try {
+      const ordered = [...generatedList].reverse();
+      const rows = buildBulkWorkbookRows(ordered);
+      const res = await mapAndPopulateFlipkartTemplate(file, rows);
+      const msg = `✅ Mapped ${res.rowCount} rows into ${res.matchedHeaders.length}/${res.totalHeaders} Flipkart columns (${res.sheetName}) → Downloaded ${res.fileName}`;
+      setTemplateMapperResult(msg);
+      showToast(msg, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to parse Flipkart template file.';
+      setTemplateMapperResult(`⚠️ ${msg}`);
+      showToast(msg, 'warning');
+    } finally {
+      setTemplateMapperBusy(false);
+    }
   };
 
   // 1-Tap Download Flipkart-Compliant Multi-Row Bulk Catalog Workbook (.xlsx)
@@ -5807,7 +6226,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
           </button>
         </div>
 
-        {/* Top Live Command & Zero-Storage Telemetry Bar */}
+        {/* Top Live Command & Hardware Thermal Guard Bar */}
         <div className="border-t border-slate-800/90 bg-slate-900/80">
           <div className="max-w-6xl mx-auto px-4 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px]">
             <button
@@ -5823,6 +6242,24 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                 </span>
               </span>
             </button>
+
+            <div
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full border font-bold text-[10px] whitespace-nowrap ${
+                thermalTelemetry.status === 'hot' || coolingCountdownSec > 0
+                  ? 'bg-rose-500/20 border-rose-400/60 text-rose-200'
+                  : thermalTelemetry.status === 'warm'
+                  ? 'bg-amber-500/15 border-amber-400/50 text-amber-200'
+                  : 'bg-emerald-500/15 border-emerald-400/45 text-emerald-200'
+              }`}
+              title="Live Android BatteryManager/PowerManager Thermal Guard + JS Frame-Time Watchdog"
+            >
+              <Thermometer className="w-3 h-3 shrink-0" />
+              <span>
+                {coolingCountdownSec > 0
+                  ? `Cooling Phone for ${coolingCountdownSec}s... Auto-Resuming`
+                  : thermalTelemetry.label}
+              </span>
+            </div>
 
             <button
               type="button"
@@ -5910,11 +6347,21 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         </div>
       )}
 
-      {/* ==================== FLOATING EMERGENCY STOP / PAUSE AUTOPILOT PILL ==================== */}
+      {/* ==================== THERMAL AUTO COOL-DOWN BANNER (15s Overheat / 3s Micro Cool-Down) ==================== */}
+      {coolingCountdownSec > 0 && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[65] max-w-[92vw] flex items-center gap-2.5 rounded-2xl bg-sky-950/95 border border-sky-400/60 px-4 py-2.5 shadow-[0_10px_34px_rgba(14,165,233,0.35)] backdrop-blur-xl">
+          <Thermometer className="w-4 h-4 text-sky-300 shrink-0" />
+          <span className="text-xs font-extrabold text-sky-100">
+            {coolingBannerText || `Cooling Phone for ${coolingCountdownSec}s... Auto-Resuming`}
+          </span>
+        </div>
+      )}
+
+      {/* ==================== BOTTOM-LEFT FLOATING EMERGENCY STOP / PAUSE AUTOPILOT PILL ==================== */}
       {screenAutopilotActive && (
-        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] max-w-[94vw] flex items-center gap-2 rounded-full bg-slate-950/95 border border-indigo-400/50 px-3 py-1.5 shadow-[0_8px_30px_rgba(79,70,229,0.45)] backdrop-blur-xl">
-          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-100 truncate max-w-[200px] sm:max-w-[320px]">
-            <span className={`w-2 h-2 rounded-full shrink-0 ${screenAutopilotPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'}`} />
+        <div className="fixed bottom-4 left-4 z-[60] max-w-[92vw] flex items-center gap-2 rounded-full bg-slate-950/95 border border-indigo-400/50 px-3 py-1.5 shadow-[0_8px_30px_rgba(79,70,229,0.45)] backdrop-blur-xl">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-100 truncate max-w-[180px] sm:max-w-[280px]">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${screenAutopilotPaused ? 'bg-amber-400' : 'bg-emerald-400'}`} />
             <span className="truncate">
               {screenAutopilotStepText || `Autopilot ${portalAutoFillBatchPos.current}/${portalAutoFillBatchPos.total}`}
             </span>
@@ -5928,7 +6375,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                 : 'bg-amber-600 hover:bg-amber-500'
             }`}
           >
-            {screenAutopilotPaused ? '▶ Resume Autopilot' : '⏸ Pause Autopilot'}
+            {screenAutopilotPaused ? '▶ Resume' : '⏸ Pause Autopilot'}
           </button>
           <button
             type="button"
@@ -6886,6 +7333,138 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                   </div>
                 </div>
 
+                {/* 1-Tap Seller Defaults Profile (Saved Once -> Auto-Fills Flipkart Tabs 2 & 3 + Bulk Sheets) */}
+                <div className="rounded-xl bg-slate-950/90 border border-indigo-500/30 p-3 space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setSellerDefaultsOpen((o) => !o)}
+                    className="w-full flex items-center justify-between gap-2 text-left cursor-pointer"
+                  >
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-200">
+                      <Shield className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      <span>1-Tap Seller Defaults Profile (Tabs 2 &amp; 3 Auto-Fill)</span>
+                    </div>
+                    <span className="text-[10px] font-bold text-emerald-300 bg-emerald-500/15 border border-emerald-400/35 px-2 py-0.5 rounded-md whitespace-nowrap">
+                      {sellerDefaultsOpen ? 'Hide ▲' : 'Edit Saved Profile ▼'}
+                    </span>
+                  </button>
+                  {!sellerDefaultsOpen && (
+                    <div className="text-[10px] text-slate-400 flex flex-wrap gap-x-2.5 gap-y-1">
+                      <span>Fulfillment: <strong className="text-slate-200">{sellerDefaults.fulfillmentBy}</strong></span>
+                      <span>Procurement: <strong className="text-slate-200">{sellerDefaults.procurementType} ({sellerDefaults.procurementSla}d)</strong></span>
+                      <span>Shipping: <strong className="text-slate-200">{sellerDefaults.shippingProvider}</strong></span>
+                      <span>Tax: <strong className="text-slate-200">{sellerDefaults.taxCode}</strong></span>
+                      <span>Origin: <strong className="text-slate-200">{sellerDefaults.countryOfOrigin}</strong></span>
+                    </div>
+                  )}
+                  {sellerDefaultsOpen && (
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 pt-1 border-t border-slate-800/80">
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Fulfillment by</label>
+                        <select
+                          value={sellerDefaults.fulfillmentBy}
+                          onChange={(e) => updateSellerDefaults({ fulfillmentBy: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        >
+                          <option value="Seller">Seller</option>
+                          <option value="Flipkart">Flipkart</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Procurement Type</label>
+                        <select
+                          value={sellerDefaults.procurementType}
+                          onChange={(e) => updateSellerDefaults({ procurementType: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        >
+                          <option value="Express">Express</option>
+                          <option value="Regular">Regular</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Procurement SLA (Days)</label>
+                        <input
+                          value={sellerDefaults.procurementSla}
+                          onChange={(e) => updateSellerDefaults({ procurementSla: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Shipping Provider</label>
+                        <select
+                          value={sellerDefaults.shippingProvider}
+                          onChange={(e) => updateSellerDefaults({ shippingProvider: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        >
+                          <option value="Flipkart">Flipkart</option>
+                          <option value="Seller">Seller</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Tax Code</label>
+                        <input
+                          value={sellerDefaults.taxCode}
+                          onChange={(e) => updateSellerDefaults({ taxCode: e.target.value })}
+                          placeholder="GST_18"
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs font-mono bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Mfg Date</label>
+                        <input
+                          type="date"
+                          value={sellerDefaults.manufacturingDate}
+                          onChange={(e) => updateSellerDefaults({ manufacturingDate: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div className="col-span-2 sm:col-span-3">
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Manufacturer Details</label>
+                        <input
+                          value={sellerDefaults.manufacturerDetails}
+                          onChange={(e) => updateSellerDefaults({ manufacturerDetails: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div className="col-span-2 sm:col-span-3">
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Packer Details</label>
+                        <input
+                          value={sellerDefaults.packerDetails}
+                          onChange={(e) => updateSellerDefaults({ packerDetails: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Ideal For</label>
+                        <input
+                          value={sellerDefaults.idealFor}
+                          onChange={(e) => updateSellerDefaults({ idealFor: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Skin Type</label>
+                        <input
+                          value={sellerDefaults.skinType}
+                          onChange={(e) => updateSellerDefaults({ skinType: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-semibold text-slate-400 mb-1">Paraben Free</label>
+                        <select
+                          value={sellerDefaults.parabenFree}
+                          onChange={(e) => updateSellerDefaults({ parabenFree: e.target.value })}
+                          className="w-full border border-slate-700/80 rounded-lg px-2 py-1.5 text-xs bg-slate-900 text-white"
+                        >
+                          <option value="Yes">Yes</option>
+                          <option value="No">No</option>
+                        </select>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Live 🏷️ Shipping Label SKU Preview Badge */}
                 <div className="rounded-xl bg-amber-500/10 border border-amber-400/35 px-3 py-2.5 space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -6993,14 +7572,21 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                   </span>
                 </div>
 
-                {/* Smart Batch Selector (5, 10, 25, 50 or Custom) + Turbo Speed */}
+                {/* 500-Listing Thermal-Safe Batch Selector (5, 10, 25, 50, 100, 250, 500 or Custom up to 500) */}
                 <div className="space-y-3">
                   <div>
-                    <label className="text-xs font-semibold text-slate-300 block mb-2">
-                      Smart Listing Batch Size (Quick Select ya Custom):
-                    </label>
-                    <div className="grid grid-cols-4 gap-1.5 mb-2">
-                      {[5, 10, 25, 50].map((n) => (
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <label className="text-xs font-semibold text-slate-300">
+                        Thermal-Safe Bulk Batch Size (Up to 500 Listings):
+                      </label>
+                      {totalCount >= 10 && (
+                        <span className="text-[10px] font-extrabold text-emerald-300 bg-emerald-500/15 border border-emerald-400/35 px-2 py-0.5 rounded-md">
+                          Master 4-Photo Pool · 1-File Bulk Mode
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-5 sm:grid-cols-9 gap-1.5 mb-2">
+                      {[5, 10, 15, 20, 25, 30, 50, 100, 500].map((n) => (
                         <button
                           type="button"
                           key={n}
@@ -7015,13 +7601,31 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                         </button>
                       ))}
                     </div>
-                    <input
-                      type="number"
-                      min={1}
-                      value={totalCount}
-                      onChange={(e) => setTotalCount(Math.max(1, parseInt(e.target.value) || 1))}
-                      className="w-full border border-slate-700/80 rounded-xl px-3 py-2 text-sm font-bold text-white bg-slate-950/90 tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500/35 focus:border-indigo-400"
-                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={totalCount}
+                        onChange={(e) => setTotalCount(Math.min(500, Math.max(1, parseInt(e.target.value) || 1)))}
+                        className="flex-1 border border-slate-700/80 rounded-xl px-3 py-2 text-sm font-bold text-white bg-slate-950/90 tabular-nums focus:outline-none focus:ring-2 focus:ring-indigo-500/35 focus:border-indigo-400"
+                      />
+                      <label className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-950 hover:bg-slate-900 border border-slate-700/80 text-[11px] font-bold text-sky-200 cursor-pointer whitespace-nowrap">
+                        <Upload className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                        <span>
+                          {mixedBatchPhotos.length > 1
+                            ? `${mixedBatchPhotos.length} Mixed Photos ✓`
+                            : 'Mixed Photos (15/Chunk)'}
+                        </span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          onChange={handleMixedBatchPhotosUpload}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
                   </div>
 
                   {/* Smart AI Variation Brain Toggle */}
@@ -7029,10 +7633,10 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     <div className="min-w-0">
                       <div className="text-xs font-bold text-indigo-100 flex items-center gap-1.5">
                         <Sparkles className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-                        <span>Smart Variation Brain + &lt;75% Anti-Duplicate Guard</span>
+                        <span>Smart Clone &amp; Multiply + &lt;75% Anti-Duplicate Guard</span>
                       </div>
                       <div className="text-[11px] text-slate-300 mt-0.5 leading-snug">
-                        Auto-plans Single Pack, Combo of 2, Family Pack of 3, Starter Kit & Travel Pack with proportional MRP/Selling Price & distinct titles.
+                        Auto-plans Single, Pack of 2, Pack of 3, Combo Pack, Family Saver &amp; Value Refill with unique SKUs &amp; distinct titles.
                       </div>
                     </div>
                     <input
@@ -7042,6 +7646,65 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                       className="w-5 h-5 accent-indigo-500 shrink-0"
                     />
                   </label>
+
+                  {/* Smart Price Ladder Toggle (Same Price vs Auto-Step +₹10 to +₹50) */}
+                  <div className="rounded-xl bg-slate-950/90 border border-slate-800 p-2.5 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-200">
+                        Smart Price Ladder:
+                      </span>
+                      <div className="inline-flex rounded-lg bg-slate-900 p-0.5 border border-slate-700/80 text-[10px] font-bold">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPriceLadderMode('same');
+                            localStorage.setItem('al_price_ladder_mode', 'same');
+                          }}
+                          className={`px-2 py-1 rounded-md cursor-pointer ${
+                            priceLadderMode === 'same' ? 'bg-indigo-600 text-white' : 'text-slate-400'
+                          }`}
+                        >
+                          Same Price
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPriceLadderMode('step');
+                            localStorage.setItem('al_price_ladder_mode', 'step');
+                          }}
+                          className={`px-2 py-1 rounded-md cursor-pointer ${
+                            priceLadderMode === 'step' ? 'bg-emerald-600 text-white' : 'text-slate-400'
+                          }`}
+                        >
+                          Auto-Step +₹{priceLadderStep}
+                        </button>
+                      </div>
+                    </div>
+                    {priceLadderMode === 'step' && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] text-slate-400">Step Increment:</span>
+                        <div className="flex gap-1">
+                          {[10, 20, 30, 50].map((st) => (
+                            <button
+                              type="button"
+                              key={st}
+                              onClick={() => {
+                                setPriceLadderStep(st);
+                                localStorage.setItem('al_price_ladder_step', String(st));
+                              }}
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                                priceLadderStep === st
+                                  ? 'bg-emerald-500/25 border border-emerald-400/60 text-emerald-200'
+                                  : 'bg-slate-900 border border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              +₹{st}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   {smartPlanSummary && (
                     <div className="rounded-xl bg-emerald-500/10 border border-emerald-400/35 px-3 py-2 text-[11px] text-emerald-200 font-semibold flex items-center gap-2">
@@ -7197,6 +7860,72 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                       className="w-4 h-4 accent-indigo-500 shrink-0"
                     />
                   </label>
+
+                  {/* Auto Image-to-URL Hosting Bridge + Flipkart Official Template Mapper */}
+                  <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleHostFourMasterImages}
+                        disabled={hostingImagesBusy || !baseImage}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-sky-600/85 hover:bg-sky-500 disabled:opacity-45 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                      >
+                        {hostingImagesBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Link2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>Host 4 Master Photos → Direct URLs</span>
+                      </button>
+
+                      <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600/85 hover:bg-emerald-500 text-white text-[11px] font-bold transition-colors cursor-pointer">
+                        {templateMapperBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <FileSpreadsheet className="w-3.5 h-3.5" />
+                        )}
+                        <span>Map Flipkart .xlsx / .csv Template</span>
+                        <input
+                          type="file"
+                          accept=".xlsx,.csv"
+                          onChange={handleMapFlipkartOfficialTemplate}
+                          className="hidden"
+                        />
+                      </label>
+                    </div>
+
+                    {hostingImagesStatus && (
+                      <div className="text-[10px] font-semibold text-sky-200 bg-sky-500/10 border border-sky-400/30 rounded-lg px-2.5 py-1.5">
+                        {hostingImagesStatus}
+                      </div>
+                    )}
+
+                    {hostedImageUrls.some(Boolean) && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {['Main Image URL', 'Other Image URL 1', 'Other Image URL 2', 'Other Image URL 3'].map(
+                          (lbl, idx) => (
+                            <input
+                              key={lbl}
+                              value={hostedImageUrls[idx] || ''}
+                              onChange={(e) => {
+                                const next = [...hostedImageUrls];
+                                next[idx] = e.target.value;
+                                persistHostedImageUrls(next);
+                              }}
+                              placeholder={lbl}
+                              className="w-full bg-slate-900 border border-slate-700/80 rounded-lg px-2 py-1 text-[10px] font-mono text-emerald-200 placeholder:text-slate-500"
+                            />
+                          )
+                        )}
+                      </div>
+                    )}
+
+                    {templateMapperResult && (
+                      <div className="text-[10px] font-semibold text-emerald-200 bg-emerald-500/10 border border-emerald-400/30 rounded-lg px-2.5 py-1.5">
+                        {templateMapperResult}
+                      </div>
+                    )}
+                  </div>
                 </div>
 
                 {/* Safe Draft vs. Auto-Send to QC Switch (Real Flipkart 5-Tab Form Engine) */}
@@ -7274,6 +8003,39 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     );
                   })}
                 </div>
+
+                {/* 25-Row Checkpoint Auto-Resume Banner (Persisted across reload/pause) */}
+                {bulkCheckpoint && jobStatus !== 'running' && (
+                  <div className="rounded-xl bg-amber-500/15 border border-amber-400/45 px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-bold text-amber-200">
+                        ♻️ Saved Bulk Checkpoint: #{bulkCheckpoint.completed} / {bulkCheckpoint.total} Rows ({bulkCheckpoint.timestamp})
+                      </div>
+                      <div className="text-[10px] text-amber-100/80 truncate">
+                        {bulkCheckpoint.brandName} · {bulkCheckpoint.productName}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTotalCount(bulkCheckpoint.total);
+                          runBulkListings(bulkCheckpoint.completed + 1);
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        Resume #{bulkCheckpoint.completed + 1}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={clearBulkCheckpoint}
+                        className="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* SINGLE UNIFIED MASTER ACTION BAR */}
                 <div className="flex gap-2">

@@ -37,6 +37,40 @@ export interface ScreenNodesCaptureResult {
   currentUrl?: string;
 }
 
+export interface NativeDeviceThermalResult {
+  tempC: number;
+  batteryPct: number;
+  isCharging: boolean;
+  thermalCode: number;
+  thermalName: string;
+  status: 'cool' | 'normal' | 'warm' | 'hot';
+  shouldCoolDown: boolean;
+}
+
+export interface SellerDefaultsProfile {
+  countryOfOrigin: string;
+  manufacturerDetails: string;
+  packerDetails: string;
+  fulfillmentBy: string; // 'Seller' | 'Flipkart'
+  procurementType: string; // 'Express' | 'Regular'
+  procurementSla: string;
+  defaultStock: string;
+  shippingProvider: string; // 'Flipkart' | 'Seller'
+  taxCode: string; // e.g. 'GST_18'
+  minOrderQty: string;
+  luxuryCess: string;
+  localHandlingFee: string;
+  zonalHandlingFee: string;
+  nationalHandlingFee: string;
+  manufacturingDate: string;
+  idealFor: string;
+  skinType: string;
+  organicType: string;
+  appliedFor: string;
+  containerType: string;
+  parabenFree: string;
+}
+
 export interface PortalAutoFillPayload {
   sku: string;
   title: string;
@@ -60,14 +94,18 @@ export interface PortalAutoFillPayload {
   description: string;
   keywords: string;
   images: string[]; // All 4 1200x1200 AI studio images (Front Hero, 45° Editorial, Infographic, Lifestyle)
-  autoSendToQc?: boolean; // true = 1-click Send to QC, false = stop on validated all-green draft
+  imageUrls?: string[]; // Direct HTTPS URLs from Auto Image-to-URL Hosting Bridge
+  autoSendToQc?: boolean; // true = 1-click Send to QC, false = Save & Go Back (validated draft)
   bulkMode?: BulkListingMode; // Mode A: bulk_sheet | Mode B: variant_matrix | Mode C: auto_queue
-  bulkFileBase64?: string; // Base64 .xlsx workbook for Mode A ("Add Listings in Bulk")
+  bulkFileBase64?: string; // Base64 .xlsx workbook for Mode A ("Add Bulk Listings")
   bulkFileName?: string;
   bulkFileMime?: string;
-  variants?: VariantRowSpec[]; // All N variant rows for Mode B ("List as N Variants in 1 Parent Listing")
+  variants?: VariantRowSpec[]; // All N variant rows for Mode B ("Multi-Variant Mode")
   batchIndex?: number;
   batchTotal?: number;
+  quantityText?: string;
+  itemsIncluded?: string[];
+  sellerDefaults?: Partial<SellerDefaultsProfile>;
 }
 
 export interface DirectPortalUploadResult {
@@ -203,8 +241,9 @@ interface NativeFlipkartPortalPlugin {
     navigateUrl?: string;
     stepBanner?: string;
   }) => Promise<{ injected: boolean }>;
+  getDeviceThermalStatus?: () => Promise<NativeDeviceThermalResult>;
   addListener?: (
-    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep' | 'autopilotPauseToggled',
+    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep' | 'autopilotPauseToggled' | 'gatedBrandAlert',
     listenerFunc: (data: Record<string, unknown>) => void
   ) => Promise<{ remove: () => void }> | { remove: () => void };
 }
@@ -404,6 +443,16 @@ export async function injectScriptIntoOpenNativeWebView(opts: {
   }
 }
 
+export async function getNativeDeviceThermalStatus(): Promise<NativeDeviceThermalResult | null> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.getDeviceThermalStatus) return null;
+    return await plugin.getDeviceThermalStatus();
+  } catch {
+    return null;
+  }
+}
+
 export function subscribeNativePortalEvents(handlers: {
   onSessionCaptured?: (data: PortalSessionCapture) => void;
   onAutoFillProgress?: (data: {
@@ -416,6 +465,7 @@ export function subscribeNativePortalEvents(handlers: {
   }) => void;
   onAutoFillStep?: (data: { stepText: string }) => void;
   onAutopilotPauseToggled?: (data: { paused: boolean }) => void;
+  onGatedBrandAlert?: (data: { brandName: string; message: string }) => void;
 }): () => void {
   const cleanups: Array<() => void> = [];
   try {
@@ -451,6 +501,12 @@ export function subscribeNativePortalEvents(handlers: {
       if (handlers.onAutopilotPauseToggled) {
         const res = plugin.addListener('autopilotPauseToggled', (d) =>
           handlers.onAutopilotPauseToggled?.(d as unknown as { paused: boolean })
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onGatedBrandAlert) {
+        const res = plugin.addListener('gatedBrandAlert', (d) =>
+          handlers.onGatedBrandAlert?.(d as unknown as { brandName: string; message: string })
         );
         Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
       }
@@ -557,6 +613,13 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       ? 'Headset'
       : (payload.title || 'Body Oil').split(/\s+/).slice(0, 2).join(' ');
 
+  const sd = payload.sellerDefaults || {};
+  const shelfMonths = (payload.shelfLife || '24 Months').match(/\d+/)?.[0] || '24';
+  const itemsIncludedList =
+    Array.isArray(payload.itemsIncluded) && payload.itemsIncluded.length > 0
+      ? payload.itemsIncluded
+      : [payload.title.split(/\s+/).slice(0, 4).join(' '), payload.quantityText || '1 Pack'];
+
   const safePayload = {
     sku: payload.sku,
     title: payload.title,
@@ -565,16 +628,36 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     verticalQuery,
     mrp: payload.mrp,
     sellingPrice: payload.sellingPrice,
-    stock: payload.stock || '50',
-    procurementSla: payload.procurementSla || '2',
+    stock: payload.stock || sd.defaultStock || '50',
+    minOrderQty: sd.minOrderQty || '1',
+    fulfillmentBy: sd.fulfillmentBy || 'Seller',
+    procurementType: sd.procurementType || 'Express',
+    procurementSla: payload.procurementSla || sd.procurementSla || '2',
+    shippingProvider: sd.shippingProvider || 'Flipkart',
+    localHandlingFee: sd.localHandlingFee || '0',
+    zonalHandlingFee: sd.zonalHandlingFee || '0',
+    nationalHandlingFee: sd.nationalHandlingFee || '0',
     hsn: payload.hsn || '33049990',
+    luxuryCess: sd.luxuryCess || '0',
     gst: payload.gst || '18',
+    taxCode: sd.taxCode || `GST_${String(payload.gst || '18').replace(/[^0-9]/g, '') || '18'}`,
     packageLength: payload.packageLength || dims.length,
     packageBreadth: payload.packageBreadth || dims.breadth,
     packageHeight: payload.packageHeight || dims.height,
     packageWeightKg: weightKg,
-    origin: payload.origin || 'India',
-    shelfLife: payload.shelfLife || '24 Months',
+    origin: payload.origin || sd.countryOfOrigin || 'India',
+    manufacturerDetails: sd.manufacturerDetails || `${payload.brand || 'Verified Seller'} India`,
+    packerDetails: sd.packerDetails || `${payload.brand || 'Verified Seller'} Packing Unit, India`,
+    manufacturingDate: sd.manufacturingDate || new Date().toISOString().slice(0, 7),
+    shelfLife: shelfMonths,
+    quantityText: payload.quantityText || '100 ml',
+    idealFor: sd.idealFor || 'Men & Women',
+    skinType: sd.skinType || 'All Skin Types',
+    organicType: sd.organicType || 'Natural',
+    appliedFor: sd.appliedFor || 'Daily Care',
+    containerType: sd.containerType || 'Bottle',
+    parabenFree: sd.parabenFree || 'Yes',
+    itemsIncluded: itemsIncludedList.slice(0, 6),
     bulletPoints: (payload.bulletPoints || []).slice(0, 5),
     description: scrubbedDescription,
     keywordPills,
@@ -855,19 +938,17 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return false;
   };
 
-  // 4. PILL-FIELD KEYWORD WRITER (Individual keywords + real Enter keypress, NEVER raw blur/change!)
-  const writeKeywordPills = async (pills) => {
-    if (!Array.isArray(pills) || pills.length === 0) return 0;
-    const ctrl = findControlByLabels(
-      ['Search Keywords', 'Keywords', 'Search Tags', 'Product Keywords'],
-      ['input[name*="keyword" i]', 'input[placeholder*="keyword" i]', '[class*="tag" i] input', '[class*="pill" i] input']
-    );
+  // 4. GENERIC PILL-FIELD ENTER WRITER (Search Keywords, Key Features, Items Included — individual Enter keypress per value!)
+  const writePillValues = async (labelCandidates, fallbackSelectors, values) => {
+    if (!Array.isArray(values) || values.length === 0) return 0;
+    const ctrl = findControlByLabels(labelCandidates, fallbackSelectors);
     if (!ctrl) return 0;
     const container = ctrl.closest('[class*="pill" i], [class*="chip" i], [class*="tag" i], [class*="multi" i]') || ctrl.parentElement;
     let added = 0;
-    for (const kw of pills) {
-      const cleanKw = String(kw || '').trim();
-      if (!cleanKw) continue;
+    for (const rawItem of values) {
+      await waitIfPaused();
+      const cleanVal = String(rawItem || '').trim();
+      if (!cleanVal) continue;
       try {
         if (container && container.click) container.click();
         ctrl.focus();
@@ -875,7 +956,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
           ? window.HTMLTextAreaElement.prototype
           : window.HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-        setter ? setter.call(ctrl, cleanKw) : (ctrl.value = cleanKw);
+        setter ? setter.call(ctrl, cleanVal) : (ctrl.value = cleanVal);
         ctrl.dispatchEvent(new Event('input', { bubbles: true }));
         await sleep(90);
         const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
@@ -889,16 +970,17 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return added;
   };
 
-  // 5. GROUPED NUMERIC FILLER (Length, Breadth, Height, Weight one at a time with settle delay!)
+  // 5. GROUPED NUMERIC FILLER (Length, Breadth, Height CM, Weight KG one at a time with 260ms settle delay!)
   const fillGroupedDimensionsSequentially = async () => {
     let count = 0;
     const dimQueue = [
-      { labels: ['Package Length', 'Length (cm)', 'Length'], sels: ['input[name*="length" i]'], val: d.packageLength },
-      { labels: ['Package Breadth', 'Breadth (cm)', 'Package Width', 'Breadth'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], val: d.packageBreadth },
-      { labels: ['Package Height', 'Height (cm)', 'Height'], sels: ['input[name*="height" i]'], val: d.packageHeight },
-      { labels: ['Package Weight', 'Weight (kg)', 'Shipping Weight', 'Weight'], sels: ['input[name*="weight" i]'], val: d.packageWeightKg },
+      { labels: ['Length', 'Package Length', 'Length (cm)'], sels: ['input[name*="length" i]'], val: d.packageLength },
+      { labels: ['Breadth', 'Package Breadth', 'Breadth (cm)', 'Package Width'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], val: d.packageBreadth },
+      { labels: ['Height', 'Package Height', 'Height (cm)'], sels: ['input[name*="height" i]'], val: d.packageHeight },
+      { labels: ['Weight', 'Package Weight', 'Weight (kg)', 'Shipping Weight'], sels: ['input[name*="weight" i]'], val: d.packageWeightKg },
     ];
     for (const field of dimQueue) {
+      await waitIfPaused();
       if (fillByLabels(field.labels, field.val, field.sels)) {
         count++;
         await sleep(260);
@@ -907,48 +989,110 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return count;
   };
 
+  // AUTO-DISMISS VIDEO-VERIFIED FLIPKART TUTORIAL MODALS ("How to Create a Single Listing" X & "A new way to add your variants!" Continue)
+  const dismissKnownFlipkartModals = async () => {
+    const bodyTxt = (document.body?.innerText || '').toLowerCase();
+    if (/how\s+to\s+create\s+a\s+single\s+listing/i.test(bodyTxt)) {
+      const closeBtn =
+        document.querySelector('[role="dialog"] button[aria-label*="close" i], [class*="modal" i] button[class*="close" i], [class*="modal" i] [class*="close" i]') ||
+        findVisibleByRegex(/^\\s*(✕|×|x|close)\\s*$/i, 'button, span, a, div[role="button"]');
+      if (closeBtn && clickClickable(closeBtn)) {
+        logStep('Auto-Dismissed "How to Create a Single Listing" YouTube Modal (✕)');
+        await sleep(600);
+        return true;
+      }
+    }
+    if (/a\s+new\s+way\s+to\s+add\s+your\s+variants|new\s+way\s+to\s+add.*variant/i.test(bodyTxt)) {
+      const contBtn = findVisibleByRegex(/^\\s*continue\\s*$/i, 'button, a, span, div[role="button"]');
+      if (contBtn && clickClickable(contBtn)) {
+        logStep('Auto-Dismissed "A new way to add your variants!" Modal -> Continue');
+        await sleep(600);
+        return true;
+      }
+    }
+    return false;
+  };
+
   const runFiveTabAutomation = async () => {
     let filledFields = 0;
+    await dismissKnownFlipkartModals();
 
-    // STEP 1: Sequential 1-by-1 4-Image Upload
-    await switchTabAndConfirmSave(['Product Photos', 'Photos', 'Images'], 'Product Photos');
+    // TAB 1: Image addition (0/5) — Sequential 1-by-1 upload of 4x 1200x1200 Studio Photos
+    logStep('Tab 1/5: Image addition — Uploading 4× 1200×1200 QC Photos sequentially...');
+    await switchTabAndConfirmSave(['Image addition', 'Product Photos', 'Photos', 'Images'], 'Image addition');
     const attachedImages = await uploadImagesSequentially(d.images);
 
-    // STEP 2: Tab — Price, Stock & Shipping
-    logStep('Step 2/6: Filling Price, Stock, SLA, HSN & Dimensions...');
-    await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
+    // TAB 2: Price, Stock and Shipping Information (0/23)
+    await waitIfPaused();
+    logStep('Tab 2/5: Filling Price, Stock, Shipping, Dimensions, HSN & Manufacturing...');
+    await switchTabAndConfirmSave(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
     if (fillByLabels(['Seller SKU ID', 'Seller SKU', 'SKU ID', 'SKU'], d.sku, ['input[name*="sku" i]', 'input[placeholder*="SKU" i]'])) filledFields++;
     if (fillByLabels(['Listing Status'], 'Active', ['select[name*="status" i]'])) filledFields++;
     if (fillByLabels(['MRP', 'Maximum Retail Price'], d.mrp, ['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'])) filledFields++;
-    if (fillByLabels(['Your Selling Price', 'Selling Price', 'Offer Price'], d.sellingPrice, ['input[name*="selling" i]', 'input[placeholder*="Selling Price" i]'])) filledFields++;
-    if (fillByLabels(['Stock', 'Inventory', 'Stock Count', 'Quantity'], d.stock, ['input[name*="stock" i]', 'input[name*="inventory" i]'])) filledFields++;
+    if (fillByLabels(['Your selling price', 'Your Selling Price', 'Selling Price', 'Offer Price'], d.sellingPrice, ['input[name*="selling" i]', 'input[placeholder*="Selling Price" i]'])) filledFields++;
+    if (fillByLabels(['Minimum Order Quantity', 'MinOQ', 'Minimum Order Quantity (MinOQ)'], d.minOrderQty, ['input[name*="minoq" i]', 'input[name*="minOrder" i]'])) filledFields++;
+    if (fillByLabels(['Fulfillment by', 'Fulfilment by'], d.fulfillmentBy, ['select[name*="fulfil" i]', 'input[name*="fulfil" i]'])) filledFields++;
+    if (fillByLabels(['Procurement type', 'Procurement Type'], d.procurementType, ['select[name*="procurementType" i]', 'input[name*="procurementType" i]'])) filledFields++;
     if (fillByLabels(['Procurement SLA', 'Dispatch SLA', 'SLA'], d.procurementSla, ['input[name*="sla" i]'])) filledFields++;
-    if (fillByLabels(['HSN', 'HSN Code'], d.hsn, ['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'])) filledFields++;
-    if (fillByLabels(['Tax Code', 'GST', 'GST %'], d.gst, ['input[name*="gst" i]', 'select[name*="tax" i]'])) filledFields++;
-    if (fillByLabels(['Country of Origin', 'Origin'], d.origin, ['input[name*="origin" i]', 'select[name*="origin" i]'])) filledFields++;
+    if (fillByLabels(['Stock', 'Inventory', 'Stock Count', 'Quantity'], d.stock, ['input[name*="stock" i]', 'input[name*="inventory" i]'])) filledFields++;
+    if (fillByLabels(['Shipping provider', 'Shipping Provider'], d.shippingProvider, ['select[name*="shippingProvider" i]', 'input[name*="shippingProvider" i]'])) filledFields++;
+    if (fillByLabels(['Local handling fee', 'Local delivery charge'], d.localHandlingFee, ['input[name*="local" i]'])) filledFields++;
+    if (fillByLabels(['Zonal handling fee', 'Zonal delivery charge'], d.zonalHandlingFee, ['input[name*="zonal" i]'])) filledFields++;
+    if (fillByLabels(['National handling fee', 'National delivery charge'], d.nationalHandlingFee, ['input[name*="national" i]'])) filledFields++;
     filledFields += await fillGroupedDimensionsSequentially();
-
-    // STEP 3: Switch to Product Description (Triggers Save of Tab 1!)
-    logStep('Step 3/6: Switching Tab to Save & Filling Product Description...');
-    await switchTabAndConfirmSave(['Product Description'], 'Product Description');
-    if (fillByLabels(['Brand', 'Brand Name'], d.brand, ['input[name*="brand" i]', 'input[placeholder*="Brand" i]'])) filledFields++;
-    if (fillByLabels(['Product Title', 'Title', 'Model Name', 'Product Name'], d.title, ['input[name*="title" i]', 'input[placeholder*="Title" i]'])) filledFields++;
+    if (fillByLabels(['HSN', 'HSN Code'], d.hsn, ['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'])) filledFields++;
+    if (fillByLabels(['Luxury Cess', 'Cess'], d.luxuryCess, ['input[name*="cess" i]'])) filledFields++;
+    if (fillByLabels(['Tax Code', 'GST', 'GST %'], d.taxCode, ['select[name*="tax" i]', 'input[name*="gst" i]'])) filledFields++;
+    if (fillByLabels(['Country Of Origin', 'Country of Origin', 'Origin'], d.origin, ['input[name*="origin" i]', 'select[name*="origin" i]'])) filledFields++;
+    if (fillByLabels(['Manufacturer Details', 'Manufacturer'], d.manufacturerDetails, ['input[name*="manufacturer" i]', 'textarea[name*="manufacturer" i]'])) filledFields++;
+    if (fillByLabels(['Packer Details', 'Packer'], d.packerDetails, ['input[name*="packer" i]', 'textarea[name*="packer" i]'])) filledFields++;
+    if (fillByLabels(['Manufacturing date', 'Manufacturing Date'], d.manufacturingDate, ['input[name*="mfg" i]', 'input[name*="manufactur" i][type="date"]'])) filledFields++;
     if (fillByLabels(['Shelf Life', 'Maximum Shelf Life'], d.shelfLife, ['input[name*="shelf" i]'])) filledFields++;
-    if (fillByLabels(['Description', 'Product Description'], d.description, ['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'])) filledFields++;
 
-    // STEP 4: Switch to Additional Description (Triggers Save of Tab 2!) & Write Keyword Pills
-    logStep('Step 4/6: Filling Additional Description & Brand-Scrubbed Keyword Pills...');
-    await switchTabAndConfirmSave(['Additional Description'], 'Additional Description');
-    const bulletsText = Array.isArray(d.bulletPoints) ? d.bulletPoints.join('; ') : '';
-    if (bulletsText && fillByLabels(['Key Features', 'Highlights', 'Other Features'], bulletsText, ['textarea[name*="feature" i]', 'input[name*="feature" i]'])) filledFields++;
-    const pillsWritten = await writeKeywordPills(d.keywordPills);
-    if (pillsWritten > 0) filledFields++;
-
-    // STEP 5: Variant Matrix Multi-Row Mode B (Clicks "Add Variant" N-1 times & populates every variant row!) + Tab-Switch Save & Read-Back Auto-Repair
-    logStep('Step 5/6: Variant Matrix ' + (d.bulkMode === 'variant_matrix' && d.variants.length > 1 ? ('(' + d.variants.length + ' Variants) ') : '') + 'Save & Read-Back Repair...');
+    // TAB 3: Product Description (0/9) — triggers Tab 2 auto-save!
     await waitIfPaused();
-    await switchTabAndConfirmSave(['Variant Matrix', 'Variant', 'Variants'], 'Variant Matrix');
+    logStep('Tab 3/5: Filling Product Description, Vertical Attributes & Items Included...');
+    await switchTabAndConfirmSave(['Product Description'], 'Product Description');
+    if (fillByLabels(['Model Name', 'Product Title', 'Title', 'Product Name'], d.title, ['input[name*="model" i]', 'input[name*="title" i]'])) filledFields++;
+    if (fillByLabels(['Brand', 'Brand Name'], d.brand, ['input[name*="brand" i]'])) filledFields++;
+    if (fillByLabels(['Quantity', 'Net Quantity'], d.quantityText, ['input[name*="quantity" i]'])) filledFields++;
+    if (fillByLabels(['Ideal For'], d.idealFor, ['select[name*="ideal" i]', 'input[name*="ideal" i]'])) filledFields++;
+    if (fillByLabels(['Skin Type'], d.skinType, ['select[name*="skin" i]', 'input[name*="skin" i]'])) filledFields++;
+    if (fillByLabels(['Organic Type'], d.organicType, ['select[name*="organic" i]', 'input[name*="organic" i]'])) filledFields++;
+    if (fillByLabels(['Applied For'], d.appliedFor, ['select[name*="applied" i]', 'input[name*="applied" i]'])) filledFields++;
+    if (fillByLabels(['Container Type'], d.containerType, ['select[name*="container" i]', 'input[name*="container" i]'])) filledFields++;
+    if (fillByLabels(['Paraben Free'], d.parabenFree, ['select[name*="paraben" i]', 'input[name*="paraben" i]'])) filledFields++;
+    const incCount = await writePillValues(
+      ['Items Included', 'Sales Package', 'In The Box'],
+      ['input[name*="included" i]', 'input[placeholder*="Enter" i]'],
+      d.itemsIncluded
+    );
+    if (incCount > 0) filledFields++;
+
+    // TAB 4: Additional Description (Optional) (0/24) — Brand-Scrubbed Description + Enter-Dispatched Pill Keywords & Key Features!
+    await waitIfPaused();
+    logStep('Tab 4/5: Filling Brand-Scrubbed Description, Search Keywords & Key Features Pills...');
+    await switchTabAndConfirmSave(['Additional Description'], 'Additional Description');
+    if (fillByLabels(['Description', 'Product Description'], d.description, ['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'])) filledFields++;
+    const kwWritten = await writePillValues(
+      ['Search Keywords', 'Keywords', 'Search Tags', 'Product Keywords'],
+      ['input[name*="keyword" i]', 'input[placeholder*="keyword" i]', '[class*="tag" i] input', '[class*="pill" i] input'],
+      d.keywordPills
+    );
+    if (kwWritten > 0) filledFields++;
+    const featWritten = await writePillValues(
+      ['Key Features', 'Highlights', 'Other Features'],
+      ['input[name*="feature" i]', 'textarea[name*="feature" i]'],
+      d.bulletPoints
+    );
+    if (featWritten > 0) filledFields++;
+
+    // TAB 5: Variant addition (optional) — Multi-Variant Mode + Tab-Switch Save & Matrix Read-Back Auto-Repair
+    await waitIfPaused();
+    logStep('Tab 5/5: Variant addition ' + (d.bulkMode === 'variant_matrix' && d.variants.length > 1 ? ('(' + d.variants.length + ' Variants) ') : '') + '& Matrix Read-Back Repair...');
+    await switchTabAndConfirmSave(['Variant addition', 'Variant Matrix', 'Variant', 'Variants'], 'Variant addition');
     await sleep(450);
+    await dismissKnownFlipkartModals();
 
     if (d.bulkMode === 'variant_matrix' && Array.isArray(d.variants) && d.variants.length > 1) {
       const targetVariants = d.variants;
@@ -956,15 +1100,15 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         await waitIfPaused();
         const addVarBtn = findVisibleByRegex(/add\\s+variant|add\\s+another\\s+variant|\\+\\s*variant/i, 'button, a, span, div[role="button"]');
         if (addVarBtn) {
-          logStep('Mode B Variant Matrix: Clicking "Add Variant" (' + (vIdx + 1) + '/' + targetVariants.length + ')...');
+          logStep('Multi-Variant Mode: Tapping "Add Variant" (' + (vIdx + 1) + '/' + targetVariants.length + ')...');
           clickClickable(addVarBtn);
           await sleep(650);
+          await dismissKnownFlipkartModals();
         } else {
           break;
         }
       }
 
-      // Populate every variant row's SKU, Pack/Size, MRP, Selling Price, Stock, SLA
       const rows = Array.from(document.querySelectorAll('tr, [class*="variant-row" i], [class*="matrix-row" i]')).filter(
         (r) => r.querySelectorAll('input:not([type="hidden"])').length >= 2
       );
@@ -989,10 +1133,10 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         if (fillRowInput(['input[name*="sla" i]'], vSpec.procurementSla)) filledFields++;
         await sleep(220);
       }
-      logStep('Mode B Variant Matrix: Filled ' + Math.min(rows.length || targetVariants.length, targetVariants.length) + ' Variant Rows ✅');
+      logStep('Multi-Variant Mode: Filled ' + Math.min(rows.length || targetVariants.length, targetVariants.length) + ' Variant Rows ✅');
     }
 
-    await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
+    await switchTabAndConfirmSave(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Verify Tab 2');
     await sleep(450);
 
     let repairedCells = 0;
@@ -1000,11 +1144,11 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       { labels: ['Procurement SLA', 'Dispatch SLA', 'SLA'], sels: ['input[name*="sla" i]'], expected: d.procurementSla },
       { labels: ['Stock', 'Inventory', 'Stock Count'], sels: ['input[name*="stock" i]', 'input[name*="inventory" i]'], expected: d.stock },
       { labels: ['MRP', 'Maximum Retail Price'], sels: ['input[name*="mrp" i]'], expected: d.mrp },
-      { labels: ['Your Selling Price', 'Selling Price'], sels: ['input[name*="selling" i]'], expected: d.sellingPrice },
-      { labels: ['Package Length', 'Length'], sels: ['input[name*="length" i]'], expected: d.packageLength },
-      { labels: ['Package Breadth', 'Breadth', 'Package Width'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], expected: d.packageBreadth },
-      { labels: ['Package Height', 'Height'], sels: ['input[name*="height" i]'], expected: d.packageHeight },
-      { labels: ['Package Weight', 'Weight'], sels: ['input[name*="weight" i]'], expected: d.packageWeightKg },
+      { labels: ['Your selling price', 'Your Selling Price', 'Selling Price'], sels: ['input[name*="selling" i]'], expected: d.sellingPrice },
+      { labels: ['Length', 'Package Length'], sels: ['input[name*="length" i]'], expected: d.packageLength },
+      { labels: ['Breadth', 'Package Breadth', 'Package Width'], sels: ['input[name*="breadth" i]', 'input[name*="width" i]'], expected: d.packageBreadth },
+      { labels: ['Height', 'Package Height'], sels: ['input[name*="height" i]'], expected: d.packageHeight },
+      { labels: ['Weight', 'Package Weight'], sels: ['input[name*="weight" i]'], expected: d.packageWeightKg },
     ];
 
     for (let pass = 1; pass <= 2; pass++) {
@@ -1023,17 +1167,17 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
       if (droppedInPass === 0) break;
       logStep('Matrix Repair Pass #' + pass + ': Restored ' + droppedInPass + ' dropped cell(s)...');
       await switchTabAndConfirmSave(['Product Description'], 'Save Repaired Matrix');
-      await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Verify Matrix');
+      await switchTabAndConfirmSave(['Price, Stock and Shipping Information', 'Price, Stock & Shipping', 'Price, Stock'], 'Verify Matrix');
     }
 
     const tabSummary = readTabBarSummary();
 
-    // STEP 6: Safe Draft vs. Auto-Send to QC Switch
+    // FINAL ACTION: "Send to QC" (Auto-Send ON) OR "Save & Go Back" (Safe Validated Draft)
     await waitIfPaused();
     let sentToQc = false;
+    const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
     if (d.autoSendToQc) {
-      logStep('Step 6/6: Auto-Send to QC ON — Clicking Send to QC...');
-      const buttons = Array.from(document.querySelectorAll('button, [role="button"]'));
+      logStep('Final Step: Auto-Send to QC ON — Clicking "Send to QC"...');
       const qcBtn = buttons.find((b) => isVisible(b) && !b.disabled && /send\\s*to\\s*qc|submit\\s*for\\s*qc/i.test(b.textContent || ''));
       if (qcBtn) {
         qcBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
@@ -1044,7 +1188,14 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         logStep('Form Filled (' + filledFields + ' fields, ' + attachedImages + ' imgs) — Ready for Send to QC');
       }
     } else {
-      logStep('Safe Draft Ready (Auto-Send OFF) — ' + filledFields + ' fields, ' + attachedImages + ' imgs' + (tabSummary ? ' | ' + tabSummary : ''));
+      const saveBackBtn = buttons.find((b) => isVisible(b) && !b.disabled && /save\\s*&\\s*go\\s*back|save\\s+and\\s+go\\s+back/i.test(b.textContent || ''));
+      if (saveBackBtn) {
+        saveBackBtn.scrollIntoView({ block: 'center', behavior: 'instant' });
+        saveBackBtn.click();
+        logStep('Saved Draft via "Save & Go Back" ✅ (' + filledFields + ' fields, ' + attachedImages + ' imgs)');
+      } else {
+        logStep('Safe Draft Ready (Auto-Send OFF) — ' + filledFields + ' fields, ' + attachedImages + ' imgs' + (tabSummary ? ' | ' + tabSummary : ''));
+      }
     }
 
     if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
@@ -1114,6 +1265,19 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     const startTime = Date.now();
     while (Date.now() - startTime < 75000) {
       await waitIfPaused();
+      await dismissKnownFlipkartModals();
+
+      // Gated Brand Guard: pause & alert immediately if Flipkart shows Gated Brand
+      const liveText = (document.body?.innerText || '').toLowerCase();
+      if (/gated\\s+brand|apply\\s+for\\s+brand\\s+approval|brand\\s+approval\\s+is\\s+required/i.test(liveText)) {
+        window.__alAutopilotPaused = true;
+        const alertMsg = 'Gated Brand detected for "' + d.brand + '" — Autopilot paused. Enter an approved brand & resume.';
+        logStep('⚠ ' + alertMsg);
+        if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onGatedBrandAlert) {
+          window.FlipkartPortalBridge.onGatedBrandAlert(d.brand || '', alertMsg);
+        }
+        await waitIfPaused();
+      }
 
       // Mode A: If bulk upload file input is already mounted, attach the multi-row .xlsx immediately!
       if (d.bulkMode === 'bulk_sheet' && !doneSteps.uploadedBulkFile) {
@@ -1133,11 +1297,11 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         return;
       }
 
-      // 1. Click "Create New Listing" if brand check already passed!
+      // 1. Click "Create New Listing" if green "You can start selling under this brand" passed!
       if (!doneSteps.clickedCreateNew) {
         const createBtn = findVisibleByRegex(/^\\s*create\\s+new\\s+listing\\s*$/i, 'button, a, span, div[role="button"]');
         if (createBtn) {
-          logStep('Nav 5/5: Clicking "Create New Listing"...');
+          logStep('Nav 5/5: Brand Verified — Clicking "Create New Listing"...');
           if (clickClickable(createBtn)) {
             doneSteps.clickedCreateNew = true;
             await sleep(1400);
@@ -1146,12 +1310,12 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 2. Brand Input + "Check Brand" button
+      // 2. "Enter Brand Name" Input + "Check Brand" button
       if (!doneSteps.checkedBrand) {
         const checkBrandBtn = findVisibleByRegex(/check\\s+brand/i, 'button, a, span, div[role="button"]');
         if (checkBrandBtn) {
           const brandInput = findControlByLabels(
-            ['Enter Brand', 'Brand Name', 'Brand'],
+            ['Enter Brand Name', 'Enter Brand', 'Brand Name', 'Brand'],
             ['input[placeholder*="brand" i]', 'input[name*="brand" i]', 'input[type="text"]']
           );
           const brandToUse = (d.brand && d.brand.trim()) ? d.brand.trim() : 'Generic';
@@ -1170,7 +1334,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 3. "Select Brand" button (appears after picking a Vertical)
+      // 3. Blue "Select Brand" button (appears after picking a Vertical)
       if (!doneSteps.clickedSelectBrand) {
         const selectBrandBtn = findVisibleByRegex(/^\\s*select\\s+brand\\s*$/i, 'button, a, span, div[role="button"]');
         if (selectBrandBtn) {
@@ -1217,7 +1381,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
             if (!isVisible(c) || c.children.length > 5) return false;
             const t = norm(c.textContent);
             if (!t || t.length < 3 || t.length > 75) return false;
-            if (/select vertical|search|add a single|bulk|back|cancel/.test(t)) return false;
+            if (/select vertical|search|add a?\\s*single|bulk|back|cancel/.test(t)) return false;
             return qWords.some((w) => t.includes(w));
           });
           if (matchedCard && clickClickable(matchedCard)) {
@@ -1229,12 +1393,12 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 5. Mode A -> "Add Listings in Bulk" OR Mode B/C -> "Add a Single Listing"
+      // 5. Mode A -> "Add Bulk Listings" / "Add Listings in Bulk" OR Mode B/C -> "Add Single Listing" / "Add a Single Listing"
       if (!doneSteps.clickedModeChoice) {
         if (d.bulkMode === 'bulk_sheet') {
-          const bulkBtn = findVisibleByRegex(/add\\s+listings?\\s+in\\s+bulk/i, 'button, a, span, div, li');
+          const bulkBtn = findVisibleByRegex(/add\\s+(?:bulk\\s+listings?|listings?\\s+in\\s+bulk)/i, 'button, a, span, div, li');
           if (bulkBtn) {
-            logStep('Nav 2/5 (Mode A Bulk): Clicking "Add Listings in Bulk"...');
+            logStep('Nav 2/5 (Mode A Bulk): Clicking "Add Bulk Listings"...');
             if (clickClickable(bulkBtn)) {
               doneSteps.clickedModeChoice = true;
               await sleep(1200);
@@ -1242,9 +1406,9 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
             }
           }
         } else {
-          const singleBtn = findVisibleByRegex(/add\\s+a?\\s*single\\s+listing/i, 'button, a, span, div, li');
+          const singleBtn = findVisibleByRegex(/add\\s+(?:a\\s+)?single\\s+listing/i, 'button, a, span, div, li');
           if (singleBtn) {
-            logStep('Nav 2/5: Clicking "Add a Single Listing"...');
+            logStep('Nav 2/5: Clicking "Add Single Listing"...');
             if (clickClickable(singleBtn)) {
               doneSteps.clickedModeChoice = true;
               await sleep(1200);
@@ -1254,11 +1418,12 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 6. My Listings Dashboard: Blue "Add New Listing" Button
+      // 6. All Listings Page: Top-Right Blue "Add Listing" / "Add New Listing" Button
       if (!doneSteps.clickedAddNew) {
-        const addNewBtn = findVisibleByRegex(/add\\s+new\\s+listing/i, 'button, a, span, div[role="button"]');
+        const addNewBtn = findVisibleByRegex(/^\\s*add\\s+(?:new\\s+)?listing\\s*$/i, 'button, a, span, div[role="button"]')
+          || findVisibleByRegex(/add\\s+(?:new\\s+)?listing/i, 'button, a, span, div[role="button"]');
         if (addNewBtn) {
-          logStep('Nav 1/5: Clicking "Add New Listing" on My Listings...');
+          logStep('Nav 1/5: Clicking "Add Listing" on All Listings...');
           if (clickClickable(addNewBtn)) {
             doneSteps.clickedAddNew = true;
             await sleep(1200);
@@ -1267,10 +1432,10 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      await sleep(900);
+      await sleep(850);
     }
 
-    logStep('Ready — Tap "Add New Listing" or open form to auto-fill.');
+    logStep('Ready — Tap "Add Listing" or open form to auto-fill.');
     window.__alFiveTabEngineRunning = false;
   };
 

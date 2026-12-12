@@ -1,7 +1,10 @@
-// Gemini AI Screen-Reading Decision Brain (Read -> Decide -> Act -> Verify)
-// 1. Instant 0ms Fast-Rule Matcher for known Flipkart Seller Hub controls
-// 2. Active Gemini 2.5 Flash JSON Vision/DOM fallback with multi-key 429 rotation
-//    whenever an unfamiliar popup, vertical selector, or validation error appears.
+// Gemini AI Screen-Reading Decision Brain (Read -> Decide -> Act -> Verify @ 1.5s interval)
+// 1. Instant 0ms Fast-Rule Matcher for exact video-verified Flipkart Seller Hub flow:
+//    - Auto-dismiss "How to Create a Single Listing" YouTube modal (top-right X)
+//    - Auto-dismiss "A new way to add your variants!" modal (bottom blue "Continue")
+//    - Detect "Gated Brand" warning and immediately pause with user alert
+//    - Exact "Add Listing" -> "Add Single Listing" / "Add Bulk Listings" -> Select Vertical -> Select Brand -> Check Brand -> Create New Listing
+// 2. Active Gemini 2.5 Flash JSON Vision/DOM fallback with multi-key 429 rotation.
 
 export type AutopilotGoal =
   | 'OPEN_ADD_LISTING'
@@ -30,7 +33,7 @@ export interface ScreenNodeSnapshot {
 }
 
 export interface AutopilotDecision {
-  action: 'TAP' | 'TYPE' | 'SCROLL' | 'WAIT' | 'DONE';
+  action: 'TAP' | 'TYPE' | 'SCROLL' | 'WAIT' | 'PAUSE_ALERT' | 'DONE';
   targetText: string;
   boundsCenter?: [number, number];
   inputValue?: string;
@@ -81,7 +84,7 @@ function findNodeMatching(
 }
 
 /**
- * Step B1: Zero-Latency 0ms Fast-Rule Matcher for known Flipkart Seller Hub controls.
+ * Step B1: Zero-Latency 0ms Fast-Rule Matcher for exact video-verified Flipkart Seller Hub controls & popups.
  */
 export function matchFastFlipkartRule(
   nodes: ScreenNodeSnapshot[],
@@ -89,7 +92,51 @@ export function matchFastFlipkartRule(
 ): AutopilotDecision | null {
   if (!Array.isArray(nodes) || nodes.length === 0) return null;
 
-  // 1. "Create New Listing" after brand check succeeds
+  const fullScreenText = nodes.map(normLabel).join(' | ');
+
+  // 0A. Auto-Dismiss Video-Verified Modal #1: "How to Create a Single Listing" YouTube Tutorial Modal -> tap top-right X
+  if (/how\s+to\s+create\s+a\s+single\s+listing/i.test(fullScreenText)) {
+    const closeBtn =
+      findNodeMatching(nodes, /^(✕|×|x|close|dismiss)$/i, { clickablePreferred: true }) ||
+      nodes
+        .filter((n) => n.clickable && n.cy < 500 && n.cx > 450 && normLabel(n).length <= 12)
+        .sort((a, b) => b.cx - a.cx)[0];
+    if (closeBtn) {
+      return {
+        action: 'TAP',
+        targetText: closeBtn.text || 'Close Tutorial Modal (✕)',
+        boundsCenter: [closeBtn.cx, closeBtn.cy],
+        source: 'fast-rule',
+        reason: 'Auto-dismissing "How to Create a Single Listing" tutorial modal (✕)',
+      };
+    }
+  }
+
+  // 0B. Auto-Dismiss Video-Verified Modal #2: "A new way to add your variants!" -> tap bottom blue "Continue"
+  if (/a\s+new\s+way\s+to\s+add\s+your\s+variants|new\s+way\s+to\s+add.*variant/i.test(fullScreenText)) {
+    const continueBtn = findNodeMatching(nodes, /^continue$/i, { clickablePreferred: true });
+    if (continueBtn) {
+      return {
+        action: 'TAP',
+        targetText: continueBtn.text || 'Continue',
+        boundsCenter: [continueBtn.cx, continueBtn.cy],
+        source: 'fast-rule',
+        reason: 'Auto-dismissing "A new way to add your variants!" modal -> Continue',
+      };
+    }
+  }
+
+  // 0C. Gated Brand Guard: immediately pause & alert user if brand requires approval!
+  if (/gated\s+brand|apply\s+for\s+brand\s+approval|brand\s+approval\s+is\s+required/i.test(fullScreenText)) {
+    return {
+      action: 'PAUSE_ALERT',
+      targetText: 'Gated Brand',
+      source: 'fast-rule',
+      reason: `Gated Brand detected for "${ctx.brand}" — Autopilot paused so you can enter an approved/ungated brand.`,
+    };
+  }
+
+  // 1. "Create New Listing" after green "You can start selling under this brand" verification
   const createNewBtn = findNodeMatching(nodes, /^create\s+new\s+listing$/i, { clickablePreferred: true });
   if (createNewBtn) {
     return {
@@ -98,25 +145,27 @@ export function matchFastFlipkartRule(
       boundsCenter: [createNewBtn.cx, createNewBtn.cy],
       nextGoal: ctx.mode === 'bulk_sheet' ? 'UPLOAD_BULK_FILE' : 'UPLOAD_4_IMAGES',
       source: 'fast-rule',
-      reason: 'Matched "Create New Listing" button',
+      reason: 'Brand verified — Tapping blue "Create New Listing"',
     };
   }
 
-  // 2. "Check Brand" & Brand Input
+  // 2. "Check Brand" & "Enter Brand Name" Input
   const checkBrandBtn = findNodeMatching(nodes, /check\s+brand/i, { clickablePreferred: true });
   if (checkBrandBtn) {
-    const brandInput = findNodeMatching(nodes, /brand|enter\s+brand/i, { editableOnly: true });
+    const brandInput = findNodeMatching(nodes, /enter\s+brand\s+name|enter\s+brand|brand\s+name|brand/i, {
+      editableOnly: true,
+    });
     const desiredBrand = (ctx.brand || 'Generic').trim();
     if (brandInput && (brandInput.text || '').trim().toLowerCase() !== desiredBrand.toLowerCase()) {
       return {
         action: 'TYPE',
-        targetText: brandInput.hint || brandInput.text || 'Brand',
+        targetText: brandInput.hint || brandInput.text || 'Enter Brand Name',
         boundsCenter: [brandInput.cx, brandInput.cy],
         inputValue: desiredBrand,
         pressEnter: false,
         nextGoal: 'CHECK_BRAND',
         source: 'fast-rule',
-        reason: `Typing Brand "${desiredBrand}" before Check Brand`,
+        reason: `Typing Brand "${desiredBrand}" into "Enter Brand Name"`,
       };
     }
     return {
@@ -125,11 +174,11 @@ export function matchFastFlipkartRule(
       boundsCenter: [checkBrandBtn.cx, checkBrandBtn.cy],
       nextGoal: 'CHECK_BRAND',
       source: 'fast-rule',
-      reason: 'Tapping "Check Brand" button',
+      reason: 'Tapping "Check Brand" to verify brand eligibility',
     };
   }
 
-  // 3. "Select Brand"
+  // 3. Blue "Select Brand" button (after picking Vertical)
   const selectBrandBtn = findNodeMatching(nodes, /^select\s+brand$/i, { clickablePreferred: true });
   if (selectBrandBtn) {
     return {
@@ -138,47 +187,53 @@ export function matchFastFlipkartRule(
       boundsCenter: [selectBrandBtn.cx, selectBrandBtn.cy],
       nextGoal: 'CHECK_BRAND',
       source: 'fast-rule',
-      reason: 'Tapping "Select Brand" button',
+      reason: 'Vertical selected — Tapping blue "Select Brand"',
     };
   }
 
-  // 4. Choose "Add Listings in Bulk" (Mode A) vs "Add a Single Listing" (Mode B / C)
+  // 4. Dropdown Choice: "Add Bulk Listings" / "Add Listings in Bulk" (Mode A) vs "Add Single Listing" / "Add a Single Listing" (Mode B / C)
   if (ctx.mode === 'bulk_sheet') {
-    const bulkBtn = findNodeMatching(nodes, /add\s+listings?\s+in\s+bulk/i, { clickablePreferred: true });
+    const bulkBtn =
+      findNodeMatching(nodes, /^add\s+bulk\s+listings?$/i, { clickablePreferred: true }) ||
+      findNodeMatching(nodes, /add\s+(?:bulk\s+listings?|listings?\s+in\s+bulk)/i, { clickablePreferred: true });
     if (bulkBtn) {
       return {
         action: 'TAP',
-        targetText: bulkBtn.text || 'Add Listings in Bulk',
+        targetText: bulkBtn.text || 'Add Bulk Listings',
         boundsCenter: [bulkBtn.cx, bulkBtn.cy],
         nextGoal: 'SELECT_VERTICAL',
         source: 'fast-rule',
-        reason: 'Mode A (5-in-1 Bulk): Tapping "Add Listings in Bulk"',
+        reason: 'Mode A Bulk: Tapping "Add Bulk Listings" from dropdown',
       };
     }
   } else {
-    const singleBtn = findNodeMatching(nodes, /add\s+a?\s*single\s+listing/i, { clickablePreferred: true });
+    const singleBtn =
+      findNodeMatching(nodes, /^add\s+(?:a\s+)?single\s+listing$/i, { clickablePreferred: true }) ||
+      findNodeMatching(nodes, /add\s+(?:a\s+)?single\s+listing/i, { clickablePreferred: true });
     if (singleBtn) {
       return {
         action: 'TAP',
-        targetText: singleBtn.text || 'Add a Single Listing',
+        targetText: singleBtn.text || 'Add Single Listing',
         boundsCenter: [singleBtn.cx, singleBtn.cy],
         nextGoal: 'SELECT_VERTICAL',
         source: 'fast-rule',
-        reason: 'Tapping "Add a Single Listing"',
+        reason: 'Tapping "Add Single Listing" from dropdown',
       };
     }
   }
 
-  // 5. My Listings Dashboard -> "Add New Listing"
-  const addNewBtn = findNodeMatching(nodes, /add\s+new\s+listing/i, { clickablePreferred: true });
+  // 5. All Listings Page -> Exact Top-Right Blue "Add Listing" (or "Add New Listing")
+  const addNewBtn =
+    findNodeMatching(nodes, /^add\s+(?:new\s+)?listing$/i, { clickablePreferred: true }) ||
+    findNodeMatching(nodes, /add\s+(?:new\s+)?listing/i, { clickablePreferred: true });
   if (addNewBtn) {
     return {
       action: 'TAP',
-      targetText: addNewBtn.text || 'Add New Listing',
+      targetText: addNewBtn.text || 'Add Listing',
       boundsCenter: [addNewBtn.cx, addNewBtn.cy],
       nextGoal: 'CHOOSE_BULK_OR_SINGLE',
       source: 'fast-rule',
-      reason: 'Tapping "Add New Listing" on My Listings dashboard',
+      reason: 'Tapping top-right blue "Add Listing" button',
     };
   }
 
@@ -215,19 +270,19 @@ export function matchFastFlipkartRule(
     }
   }
 
-  // 8. Save and Go Back / Next / Save buttons during SAVE_AND_NEXT
+  // 8. Save & Go Back / Save / Next buttons during SAVE_AND_NEXT
   if (ctx.goal === 'SAVE_AND_NEXT') {
-    const saveNextBtn = findNodeMatching(nodes, /^(save\s+and\s+go\s+back|save\s+&\s+continue|save|next)$/i, {
+    const saveNextBtn = findNodeMatching(nodes, /^(save\s*&\s*go\s+back|save\s+and\s+go\s+back|save\s*&\s*continue|save|next)$/i, {
       clickablePreferred: true,
     });
     if (saveNextBtn) {
       return {
         action: 'TAP',
-        targetText: saveNextBtn.text || 'Save',
+        targetText: saveNextBtn.text || 'Save & Go Back',
         boundsCenter: [saveNextBtn.cx, saveNextBtn.cy],
         nextGoal: 'SEND_TO_QC',
         source: 'fast-rule',
-        reason: `Tapping "${saveNextBtn.text}" to persist section`,
+        reason: `Tapping "${saveNextBtn.text}" to save listing`,
       };
     }
   }
@@ -245,7 +300,6 @@ export async function decideNextAutopilotAction(
   ctx: AutopilotScreenContext,
   geminiApiKeys: string[]
 ): Promise<AutopilotDecision> {
-  // 1. Instant 0ms rule match first
   const fastMatch = matchFastFlipkartRule(nodes, ctx);
   if (fastMatch) return fastMatch;
 
@@ -255,13 +309,13 @@ export async function decideNextAutopilotAction(
       action: 'WAIT',
       targetText: '',
       source: 'fast-rule',
-      reason: validKeys.length === 0
-        ? 'Waiting for known Flipkart button (add Gemini Key for AI popup handling)'
-        : 'Waiting for Flipkart screen controls to load...',
+      reason:
+        validKeys.length === 0
+          ? 'Waiting for known Flipkart button (add Gemini Key for AI popup handling)'
+          : 'Waiting for Flipkart screen controls to load...',
     };
   }
 
-  // Compact node summary (max 45 interactive/labeled elements to stay ultra-fast & token-lean)
   const compactNodes = nodes.slice(0, 45).map((n) => ({
     t: n.text || n.desc || n.hint || '',
     ed: n.editable ? 1 : 0,
@@ -277,7 +331,7 @@ export async function decideNextAutopilotAction(
     `Visible Screen Nodes (t=label, ed=editable, cl=clickable, c=[cx,cy]):`,
     JSON.stringify(compactNodes),
     `Return ONLY valid JSON: {"action":"TAP"|"TYPE"|"SCROLL"|"WAIT","targetText":"string","boundsCenter":[x,y],"inputValue":"string","pressEnter":false,"reason":"short reason"}`,
-    `Pick the exact next UI action to advance this Flipkart listing (dismiss blocking popups, pick matching vertical, fill required field, or tap Next/Save).`,
+    `Pick the exact next UI action to advance this Flipkart listing (close YouTube/variant tutorial modals, pick matching vertical, fill required field, or tap Save & Go Back / Send to QC).`,
   ].join('\n');
 
   for (let i = 0; i < validKeys.length; i++) {
@@ -299,7 +353,7 @@ export async function decideNextAutopilotAction(
       );
 
       if (resp.status === 429 || resp.status === 403) {
-        continue; // Rotate to next Gemini key
+        continue;
       }
       if (!resp.ok) continue;
 

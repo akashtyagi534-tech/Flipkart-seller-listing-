@@ -73,7 +73,7 @@ jobs:
           # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
           APP_GRADLE="android/app/build.gradle"
           if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
-            sed -i 's|versionName "1.0"|versionName "6.0"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+            sed -i 's|versionName "1.0"|versionName "7.0"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
           fi
 
           # Copy native FlipkartPortalPlugin + FlipkartAutopilotAccessibilityService + XML config
@@ -255,18 +255,15 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v6.0.${{ github.run_number }}
-          name: Auto-Lister Pro Max v6.0 (Build #${{ github.run_number }})
+          tag_name: v7.0.${{ github.run_number }}
+          name: Auto-Lister Pro Max v7.0 (Build #${{ github.run_number }})
           body: |
-            Automated 64-bit CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
+            Automated 64-bit CI/CD build for **Auto-Lister Pro Max v7.0** (`com.autolister.pro.ai`).
 
-            - **Self-Driving Android Accessibility Autopilot (`FlipkartAutopilotAccessibilityService`)**: Reads live screen node hierarchies, executes real human finger tap gestures (`dispatchGesture`), populates inputs with clipboard paste fallback, and provides a 1-tap **Enable Screen-Reader Autopilot** banner + Floating **⏸ Pause Autopilot** pill.
-            - **Gemini 2.5 Flash AI Screen-Reading Decision Loop**: Instant 0ms fast-rule matching for Flipkart Seller Hub controls + automatic Gemini 2.5 Flash JSON vision/DOM brain fallback for unfamiliar popups, verticals, and dialogs.
-            - **True 5-in-1 Smart Bulk Listing Engine**:
-              - **Mode A**: 1-File Multi-Row Flipkart Bulk Catalog Workbook (`.xlsx`) auto-uploaded via **Add Listings in Bulk**.
-              - **Mode B**: **5-in-1 Variant Matrix** — taps **Add Variant** `N-1` times and fills all rows in 1 parent listing.
-              - **Mode C**: **Continuous Auto-Queue** (`1/N → N/N`) looping automatically through the entire batch.
-            - **4-Style `1200×1200` Studio Gallery with 429 Offline Compositor Fallback**: Pure White `#FFFFFF` Hero, 45° Editorial, Benefits Infographic, and Lifestyle Scene with zero blank slots.
+            - **1:1 Video-Verified Flipkart Seller Hub 5-Tab Flow & Popup Auto-Dismiss**: Auto-clicks **Add Listing → Add Single Listing / Add Bulk Listings**, dismisses *"How to Create a Single Listing"* (`✕`) and *"A new way to add your variants!"* (`Continue`), pauses & alerts on **"Gated Brand"**, and fills every Tab 1–5 field (`Image addition`, `Price, Stock & Shipping`, `Product Description`, `Additional Description`, `Variant addition`, `Save & Go Back` / `Send to QC`).
+            - **Quick Batch Chips (`5, 10, 15, 20, 25, 30, 50, 100, 500`) + Smart Price Ladder + 1-Tap Seller Defaults Profile**: Clone & multiply across `Single`, `Pack of 2`, `Pack of 3`, `Combo Pack`, `Family Saver`, and `Value Refill` with toggleable Same Price vs Auto-Step (`+₹10` to `+₹50`).
+            - **Auto Image-to-URL Hosting Bridge + Flipkart Official Template Mapper**: Upload 4 cached `1200×1200` Master Studio Photos once for direct HTTPS URLs (`Main Image URL`, `Other Image URL 1..3`) and auto-map into Flipkart's downloaded `.xlsx` / `.csv` templates.
+            - **Thermal-Safe Cool-Down & 25-Row Checkpoint Auto-Resume**: Saves progress checkpoints every 25 rows with 3s micro cool-down & 15s overheat guard (`>41°C` / `MODERATE`).
             - **Android 64-Bit APK (Direct Install — No Unzip Needed)**: Download `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
@@ -283,5 +280,5 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Tap below on your phone to download and install the direct \`.apk\` file without extracting any \`.zip\`:" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v6.0.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v7.0.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
           echo "- **[Open GitHub Releases Page](https://github.com/${{ github.repository }}/releases/latest)**" >> "$GITHUB_STEP_SUMMARY"
