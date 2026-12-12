@@ -73,13 +73,14 @@ jobs:
           # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
           APP_GRADLE="android/app/build.gradle"
           if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
-            sed -i 's|versionName "1.0"|versionName "7.1"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+            sed -i 's|versionName "1.0"|versionName "7.2"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
           fi
 
-          # Copy native FlipkartPortalPlugin + FlipkartAutopilotAccessibilityService + XML config
+          # Copy native MainActivity + FlipkartPortalPlugin + FlipkartAutopilotAccessibilityService + XML config
           PKG_DIR="android/app/src/main/java/com/autolister/pro/ai"
           RES_XML_DIR="android/app/src/main/res/xml"
           mkdir -p "$PKG_DIR" "$RES_XML_DIR"
+          cp android-native/MainActivity.java "$PKG_DIR/MainActivity.java"
           cp android-native/FlipkartPortalPlugin.java "$PKG_DIR/FlipkartPortalPlugin.java"
           cp android-native/FlipkartAutopilotAccessibilityService.java "$PKG_DIR/FlipkartAutopilotAccessibilityService.java"
           cp android-native/autopilot_accessibility_config.xml "$RES_XML_DIR/autopilot_accessibility_config.xml"
@@ -120,47 +121,7 @@ jobs:
           '
           fi
 
-          MAIN_ACT="$PKG_DIR/MainActivity.java"
-          cat << 'EOF' > "$MAIN_ACT"
-          package com.autolister.pro.ai;
-
-          import android.os.Bundle;
-          import android.webkit.CookieManager;
-          import android.webkit.WebSettings;
-          import com.getcapacitor.BridgeActivity;
-
-          public class MainActivity extends BridgeActivity {
-              private static final String DESKTOP_CHROME_UA =
-                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
-              @Override
-              public void onCreate(Bundle savedInstanceState) {
-                  registerPlugin(FlipkartPortalPlugin.class);
-                  super.onCreate(savedInstanceState);
-                  CookieManager cookieManager = CookieManager.getInstance();
-                  cookieManager.setAcceptCookie(true);
-                  if (getBridge() != null && getBridge().getWebView() != null) {
-                      cookieManager.setAcceptThirdPartyCookies(getBridge().getWebView(), true);
-                      WebSettings settings = getBridge().getWebView().getSettings();
-                      settings.setUserAgentString(DESKTOP_CHROME_UA);
-                      settings.setDomStorageEnabled(true);
-                      settings.setDatabaseEnabled(true);
-                      settings.setJavaScriptEnabled(true);
-                      settings.setUseWideViewPort(true);
-                      settings.setLoadWithOverviewMode(true);
-                      settings.setSupportZoom(true);
-                      settings.setBuiltInZoomControls(true);
-                      settings.setDisplayZoomControls(false);
-                  }
-              }
-
-              @Override
-              public void onPause() {
-                  super.onPause();
-                  CookieManager.getInstance().flush();
-              }
-          }
-          EOF
+          echo "✅ Installed MainActivity.java, FlipkartPortalPlugin.java, and 64-bit ABI packaging cleanly."
 
       - name: Cache Gradle dependencies
         uses: actions/cache@v4
@@ -255,14 +216,14 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v7.1.${{ github.run_number }}
-          name: Auto-Lister Pro Max v7.1 (Build #${{ github.run_number }})
+          tag_name: v7.2.${{ github.run_number }}
+          name: Auto-Lister Pro Max v7.2 (Build #${{ github.run_number }})
           body: |
-            Automated 64-bit CI/CD build for **Auto-Lister Pro Max v7.1** (`com.autolister.pro.ai`).
+            Automated 64-bit CI/CD build for **Auto-Lister Pro Max v7.2** (`com.autolister.pro.ai`).
 
-            - **Eliminated Premature "Sent to QC ✅" Status**: Removed blind file-input matching on **Select Vertical** and strict-gated `"Sent to QC ✅"` so status only updates on real Flipkart DOM slot counters (`(4/5)`, `(23/23)`, `(9/9)`, `(24/24)`) and real QC confirmation.
-            - **Fixed Invalid Image Format Error (Genuine Canvas JPEG)**: Every studio image is now re-encoded via HTML5 `<canvas>.toBlob('image/jpeg', 0.94)` into genuine `image/jpeg` files (`product_front_1200x1200.jpg`, etc.) and NEVER injected into `"Upload Front View"` on **Select Vertical**.
-            - **Fixed Variant Popup "Continue" & "Select Vertical" → "Select Brand" Flow**: Immediately dismisses *"A new way to add your variants!"* (`Continue`) & tutorial popups (`✕`), clicks matching **`Your Verticals`** cards or searches via **`Enter Product Name, Brand, Flipkart URL here`**, waits 800ms for blue **`Select Brand`**, checks Brand, and launches **`Create New Listing`** / Bulk Upload.
+            - **1-Click Zero-Manual Flipkart Bulk Pipeline**: Direct jump to `seller.flipkart.com/index.html#dashboard/add-listings` (auto-selecting **Add Bulk Listings**).
+            - **Native Android Download Interceptor**: Silently captures Flipkart's blank `.xls`/`.xlsx`/`.csv` template into app cache using active session cookies and triggers instant in-memory SheetJS auto-fill for 5 to 500 rows + 4 `1200x1200` JPEG URLs.
+            - **Auto-Attach `onShowFileChooser` Bridge**: Automatically attaches `FLIPKART_BULK_READY.xlsx` when tapping **Upload File** on Flipkart (with live `Auto-Attach: ON/OFF` toggle).
             - **Android 64-Bit APK (Direct Install — No Unzip Needed)**: Download `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
@@ -279,5 +240,5 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Tap below on your phone to download and install the direct \`.apk\` file without extracting any \`.zip\`:" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v7.1.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v7.2.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
           echo "- **[Open GitHub Releases Page](https://github.com/${{ github.repository }}/releases/latest)**" >> "$GITHUB_STEP_SUMMARY"

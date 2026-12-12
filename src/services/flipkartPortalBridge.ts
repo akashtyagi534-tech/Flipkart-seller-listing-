@@ -216,6 +216,9 @@ interface NativeFlipkartPortalPlugin {
     storeHint?: string;
     desktopMode?: boolean;
     autoSendToQc?: boolean;
+    autoSelectBulkTab?: boolean;
+    expectedRowCount?: number;
+    autoAttachEnabled?: boolean;
   }) => Promise<{ opened: boolean; mode: string; desktopMode?: boolean }>;
   getCapturedSession: () => Promise<PortalSessionCapture>;
   verifySession: () => Promise<VerifySessionResult>;
@@ -248,8 +251,47 @@ interface NativeFlipkartPortalPlugin {
     mimeType?: string;
     shareAfterSave?: boolean;
   }) => Promise<{ saved: boolean; path?: string; reason?: string }>;
+  saveReadyBulkExcelToCache?: (opts: {
+    fileName?: string;
+    base64: string;
+    rowCount?: number;
+    saveBackupToDownloads?: boolean;
+    bannerText?: string;
+  }) => Promise<{
+    saved: boolean;
+    cachePath?: string;
+    downloadsPath?: string;
+    sizeBytes?: number;
+    reason?: string;
+  }>;
+  setAutoAttachBulkFile?: (opts: { enabled: boolean }) => Promise<{ enabled: boolean }>;
+  getReadyBulkCacheStatus?: () => Promise<{
+    exists: boolean;
+    path?: string;
+    sizeBytes?: number;
+    autoAttachEnabled?: boolean;
+  }>;
+  readCapturedTemplateFromCache?: () => Promise<{
+    exists: boolean;
+    path?: string;
+    base64?: string;
+    byteLength?: number;
+    reason?: string;
+  }>;
+  updatePipelineBanner?: (opts: {
+    text: string;
+    tone?: 'info' | 'filling' | 'ready';
+  }) => Promise<{ updated: boolean }>;
   addListener?: (
-    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep' | 'autopilotPauseToggled' | 'gatedBrandAlert',
+    eventName:
+      | 'sessionCaptured'
+      | 'autoFillProgress'
+      | 'autoFillStep'
+      | 'autopilotPauseToggled'
+      | 'gatedBrandAlert'
+      | 'flipkartTemplateDownloaded'
+      | 'bulkFileAutoAttached'
+      | 'autoAttachToggled',
     listenerFunc: (data: Record<string, unknown>) => void
   ) => Promise<{ remove: () => void }> | { remove: () => void };
 }
@@ -299,11 +341,14 @@ export async function openNativeEmbeddedPortalWebView(opts: {
   storeHint?: string;
   desktopMode?: boolean;
   autoSendToQc?: boolean;
+  autoSelectBulkTab?: boolean;
+  expectedRowCount?: number;
+  autoAttachEnabled?: boolean;
 }): Promise<boolean> {
   try {
     const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
     if (!plugin?.openPortalWebView) return false;
-    // Direct clean Desktop WebView (no synthetic React auto-clicker scripts or blocking overlays)
+    // Direct clean Desktop WebView with optional 1-Click Bulk Upload Bridge (no synthetic form auto-clicker)
     await plugin.openPortalWebView({
       url: opts.url,
       mode: 'login',
@@ -314,6 +359,9 @@ export async function openNativeEmbeddedPortalWebView(opts: {
       storeHint: opts.storeHint ?? '',
       desktopMode: opts.desktopMode !== false,
       autoSendToQc: false,
+      autoSelectBulkTab: Boolean(opts.autoSelectBulkTab),
+      expectedRowCount: opts.expectedRowCount ?? 5,
+      autoAttachEnabled: opts.autoAttachEnabled !== false,
     });
     return true;
   } catch {
@@ -339,6 +387,91 @@ export async function saveFileToNativeDownloads(opts: {
     });
   } catch {
     return null;
+  }
+}
+
+export async function saveReadyBulkExcelToNativeCache(opts: {
+  fileName?: string;
+  base64: string;
+  rowCount: number;
+  saveBackupToDownloads?: boolean;
+  bannerText?: string;
+}): Promise<{
+  saved: boolean;
+  cachePath?: string;
+  downloadsPath?: string;
+  sizeBytes?: number;
+  reason?: string;
+} | null> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.saveReadyBulkExcelToCache) return null;
+    return await plugin.saveReadyBulkExcelToCache({
+      fileName: opts.fileName || 'FLIPKART_BULK_READY.xlsx',
+      base64: opts.base64,
+      rowCount: opts.rowCount,
+      saveBackupToDownloads: opts.saveBackupToDownloads !== false,
+      bannerText:
+        opts.bannerText ||
+        `✅ ${opts.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function setNativeAutoAttachBulkFile(enabled: boolean): Promise<boolean> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.setAutoAttachBulkFile) return enabled;
+    const res = await plugin.setAutoAttachBulkFile({ enabled });
+    return Boolean(res?.enabled);
+  } catch {
+    return enabled;
+  }
+}
+
+export async function getNativeReadyBulkCacheStatus(): Promise<{
+  exists: boolean;
+  path?: string;
+  sizeBytes?: number;
+  autoAttachEnabled?: boolean;
+} | null> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.getReadyBulkCacheStatus) return null;
+    return await plugin.getReadyBulkCacheStatus();
+  } catch {
+    return null;
+  }
+}
+
+export async function readNativeCapturedTemplate(): Promise<{
+  exists: boolean;
+  path?: string;
+  base64?: string;
+  byteLength?: number;
+} | null> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.readCapturedTemplateFromCache) return null;
+    return await plugin.readCapturedTemplateFromCache();
+  } catch {
+    return null;
+  }
+}
+
+export async function updateNativePipelineBanner(
+  text: string,
+  tone: 'info' | 'filling' | 'ready' = 'info'
+): Promise<boolean> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.updatePipelineBanner) return false;
+    const res = await plugin.updatePipelineBanner({ text, tone });
+    return Boolean(res?.updated);
+  } catch {
+    return false;
   }
 }
 
@@ -478,6 +611,13 @@ export async function getNativeDeviceThermalStatus(): Promise<NativeDeviceTherma
   }
 }
 
+export interface CapturedFlipkartTemplateEvent {
+  path: string;
+  fileName?: string;
+  base64?: string;
+  byteLength?: number;
+}
+
 export function subscribeNativePortalEvents(handlers: {
   onSessionCaptured?: (data: PortalSessionCapture) => void;
   onAutoFillProgress?: (data: {
@@ -491,6 +631,9 @@ export function subscribeNativePortalEvents(handlers: {
   onAutoFillStep?: (data: { stepText: string }) => void;
   onAutopilotPauseToggled?: (data: { paused: boolean }) => void;
   onGatedBrandAlert?: (data: { brandName: string; message: string }) => void;
+  onTemplateDownloaded?: (data: CapturedFlipkartTemplateEvent) => void;
+  onBulkFileAutoAttached?: (data: { fileName: string; path: string; rowCount: number }) => void;
+  onAutoAttachToggled?: (data: { enabled: boolean }) => void;
 }): () => void {
   const cleanups: Array<() => void> = [];
   try {
@@ -532,6 +675,26 @@ export function subscribeNativePortalEvents(handlers: {
       if (handlers.onGatedBrandAlert) {
         const res = plugin.addListener('gatedBrandAlert', (d) =>
           handlers.onGatedBrandAlert?.(d as unknown as { brandName: string; message: string })
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onTemplateDownloaded) {
+        const res = plugin.addListener('flipkartTemplateDownloaded', (d) =>
+          handlers.onTemplateDownloaded?.(d as unknown as CapturedFlipkartTemplateEvent)
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onBulkFileAutoAttached) {
+        const res = plugin.addListener('bulkFileAutoAttached', (d) =>
+          handlers.onBulkFileAutoAttached?.(
+            d as unknown as { fileName: string; path: string; rowCount: number }
+          )
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onAutoAttachToggled) {
+        const res = plugin.addListener('autoAttachToggled', (d) =>
+          handlers.onAutoAttachToggled?.(d as unknown as { enabled: boolean })
         );
         Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
       }

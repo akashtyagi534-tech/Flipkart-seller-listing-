@@ -6,6 +6,7 @@ import {
   scrubBrandAndMarketplaceText,
   parsePackageDimensionsNumeric,
   parsePackageWeightKg,
+  saveReadyBulkExcelToNativeCache,
 } from './flipkartPortalBridge';
 import {
   FlipkartBulkRowInput,
@@ -45,6 +46,16 @@ function uint8ToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+function base64ToUint8(base64: string): Uint8Array {
+  const clean = base64.includes(',') ? base64.split(',')[1] : base64;
+  const binary = atob(clean.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 /**
@@ -619,12 +630,19 @@ function resolveFieldValue(item: FlipkartBulkRowInput, field: CanonicalFieldKey)
  * auto-detects the catalog sheet & column headers, injects all `N` rows (5 to 500),
  * preserves all other template sheets, and saves `FLIPKART_BULK_READY.xlsx` to Downloads.
  */
-export async function mapAndPopulateFlipkartTemplate(
-  templateFile: File,
+function populateWorkbookBytesWithFlipkartRows(
+  rawBytes: Uint8Array,
   rows: FlipkartBulkRowInput[]
-): Promise<TemplateMappingResult> {
-  const arrayBuffer = await templateFile.arrayBuffer();
-  const wb = XLSX.read(arrayBuffer, { type: 'array', cellDates: true });
+): {
+  fileName: string;
+  sheetName: string;
+  matchedHeaders: string[];
+  totalHeaders: number;
+  rowCount: number;
+  blob: Blob;
+  base64: string;
+} {
+  const wb = XLSX.read(rawBytes, { type: 'array', cellDates: true });
 
   if (!wb.SheetNames || wb.SheetNames.length === 0) {
     throw new Error('No worksheets found inside this Flipkart template file.');
@@ -724,22 +742,100 @@ export async function mapAndPopulateFlipkartTemplate(
   const blob = new Blob([bytes], {
     type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
   });
-  const fileName = 'FLIPKART_BULK_READY.xlsx';
-
-  const saved = await saveOrDownloadXlsxFile({
-    blob,
-    base64,
-    fileName,
-  });
 
   return {
-    fileName,
+    fileName: 'FLIPKART_BULK_READY.xlsx',
     sheetName: bestSheetName,
     matchedHeaders: bestMap.map((m) => m.header),
     totalHeaders: bestTotalHeaders,
     rowCount: rows.length,
     blob,
     base64,
+  };
+}
+
+/**
+ * Instant In-Memory Auto-Filler triggered by Native Android `flipkartTemplateDownloaded`:
+ * Reads the silently captured Flipkart blank `.xls`/`.xlsx` template from base64, populates all N (5..500) rows
+ * with the 4 direct `.jpg` image URLs, saves `FLIPKART_BULK_READY.xlsx` into Android cacheDir (for zero-browse
+ * `onShowFileChooser` auto-attach) AND saves a backup copy into `Downloads/`.
+ */
+export async function autoFillCapturedFlipkartTemplateBase64(
+  templateBase64: string,
+  rows: FlipkartBulkRowInput[]
+): Promise<TemplateMappingResult & { cachePath?: string }> {
+  const rawBytes = base64ToUint8(templateBase64);
+  const built = populateWorkbookBytesWithFlipkartRows(rawBytes, rows);
+  const bannerText = `✅ ${built.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`;
+
+  const nativeSaved = await saveReadyBulkExcelToNativeCache({
+    fileName: built.fileName,
+    base64: built.base64,
+    rowCount: built.rowCount,
+    saveBackupToDownloads: true,
+    bannerText,
+  });
+
+  if (nativeSaved?.saved) {
+    return {
+      ...built,
+      savedVia: 'android_downloads',
+      savedPath: nativeSaved.downloadsPath || `Downloads/${built.fileName}`,
+      cachePath: nativeSaved.cachePath,
+    };
+  }
+
+  // Browser / PWA fallback
+  const saved = await saveOrDownloadXlsxFile({
+    blob: built.blob,
+    base64: built.base64,
+    fileName: built.fileName,
+  });
+
+  return {
+    ...built,
+    savedVia: saved.savedVia,
+    savedPath: saved.path,
+  };
+}
+
+/**
+ * Reads ANY blank Flipkart Seller Hub template (`.xls`, `.xlsx`, or `.csv`) via SheetJS,
+ * auto-detects the catalog sheet & column headers, injects all `N` rows (5 to 500),
+ * preserves all other template sheets, saves to Android cache (for Auto-Attach) + Downloads.
+ */
+export async function mapAndPopulateFlipkartTemplate(
+  templateFile: File,
+  rows: FlipkartBulkRowInput[]
+): Promise<TemplateMappingResult> {
+  const arrayBuffer = await templateFile.arrayBuffer();
+  const built = populateWorkbookBytesWithFlipkartRows(new Uint8Array(arrayBuffer), rows);
+
+  // Also cache in Android cacheDir so "Upload File" auto-attach works right away!
+  const nativeCached = await saveReadyBulkExcelToNativeCache({
+    fileName: built.fileName,
+    base64: built.base64,
+    rowCount: built.rowCount,
+    saveBackupToDownloads: true,
+    bannerText: `✅ ${built.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`,
+  });
+
+  if (nativeCached?.saved) {
+    return {
+      ...built,
+      savedVia: 'android_downloads',
+      savedPath: nativeCached.downloadsPath || `Downloads/${built.fileName}`,
+    };
+  }
+
+  const saved = await saveOrDownloadXlsxFile({
+    blob: built.blob,
+    base64: built.base64,
+    fileName: built.fileName,
+  });
+
+  return {
+    ...built,
     savedVia: saved.savedVia,
     savedPath: saved.path,
   };

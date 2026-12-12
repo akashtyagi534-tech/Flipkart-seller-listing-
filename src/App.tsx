@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import {
   BulkListingMode,
+  CapturedFlipkartTemplateEvent,
   PortalAutoFillPayload,
   PortalSessionCapture,
   SellerDefaultsProfile,
@@ -39,6 +40,10 @@ import {
   dispatchNativeAutopilotAction,
   setNativeAutopilotPaused,
   injectScriptIntoOpenNativeWebView,
+  saveReadyBulkExcelToNativeCache,
+  setNativeAutoAttachBulkFile,
+  readNativeCapturedTemplate,
+  updateNativePipelineBanner,
 } from './services/flipkartPortalBridge';
 import {
   AutopilotGoal,
@@ -54,6 +59,7 @@ import {
 import {
   uploadFourMasterImagesToUrls,
   mapAndPopulateFlipkartTemplate,
+  autoFillCapturedFlipkartTemplateBase64,
 } from './services/imageHostingAndTemplateMapper';
 import {
   GEMINI_STUDIO_STYLES,
@@ -1113,6 +1119,16 @@ export default function App() {
   const [screenAutopilotGoal, setScreenAutopilotGoal] = useState<AutopilotGoal>('OPEN_ADD_LISTING');
   const [screenAutopilotStepText, setScreenAutopilotStepText] = useState<string>('');
   const [bulkWorkbookExporting, setBulkWorkbookExporting] = useState<boolean>(false);
+  const [autoAttachBulkFile, setAutoAttachBulkFile] = useState<boolean>(
+    () => localStorage.getItem('al_auto_attach_bulk') !== 'false'
+  );
+  const [bulkPipelineLaunching, setBulkPipelineLaunching] = useState<boolean>(false);
+  const [bulkPipelineBanner, setBulkPipelineBanner] = useState<{
+    text: string;
+    tone: 'info' | 'filling' | 'ready';
+  } | null>(null);
+  const templateAutoFillLockRef = useRef<number>(0);
+  const ensureBulkRowsRef = useRef<(overrideUrls?: string[]) => FlipkartBulkRowInput[]>(() => []);
   const screenAutopilotPausedRef = useRef<boolean>(false);
   const screenAutopilotActiveRef = useRef<boolean>(false);
   const autoQueueItemsRef = useRef<GeneratedListing[]>([]);
@@ -5183,16 +5199,188 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
           screenAutopilotActiveRef.current = false;
         }
       },
+      onTemplateDownloaded: (evt) => {
+        void handleCapturedFlipkartTemplateEvent(evt);
+      },
+      onBulkFileAutoAttached: (evt) => {
+        const msg = `✅ Auto-Attached ${evt.fileName || 'FLIPKART_BULK_READY.xlsx'} (${evt.rowCount || totalCount} rows) to Flipkart!`;
+        setBulkPipelineBanner({ text: msg, tone: 'ready' });
+        showToast(msg, 'success');
+      },
+      onAutoAttachToggled: (evt) => {
+        const next = Boolean(evt.enabled);
+        setAutoAttachBulkFile(next);
+        localStorage.setItem('al_auto_attach_bulk', String(next));
+      },
     });
+
+    const onWindowTemplateDownloaded = (ev: Event) => {
+      const detail = (ev as CustomEvent<CapturedFlipkartTemplateEvent>).detail;
+      if (detail) {
+        void handleCapturedFlipkartTemplateEvent(detail);
+      }
+    };
+    window.addEventListener('flipkartTemplateDownloaded', onWindowTemplateDownloaded);
+
     return () => {
       unsubPortal();
+      window.removeEventListener('flipkartTemplateDownloaded', onWindowTemplateDownloaded);
       if (autoReturnTimerRef.current) {
         window.clearTimeout(autoReturnTimerRef.current);
       }
     };
   }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount, bulkListingMode, autoSendToQc]);
 
-  // Auto-clicker loop removed: replaced by Direct SheetJS Bulk Excel (.xlsx) Generator & Clean Seller Hub WebView
+  // Instant In-Memory SheetJS Auto-Filler when Native DownloadListener captures Flipkart's Blank Template
+  const handleCapturedFlipkartTemplateEvent = async (evt: CapturedFlipkartTemplateEvent) => {
+    const now = Date.now();
+    // Deduplicate when both Capacitor listener and window CustomEvent fire for the same template capture
+    if (now - templateAutoFillLockRef.current < 1800) return;
+    templateAutoFillLockRef.current = now;
+
+    const rows = ensureBulkRowsRef.current();
+    const fillingMsg = `Template Captured! Auto-Filling ${rows.length} Rows & Image URLs...`;
+    setBulkPipelineBanner({ text: fillingMsg, tone: 'filling' });
+    setTemplateMapperBusy(true);
+    void updateNativePipelineBanner(fillingMsg, 'filling');
+
+    try {
+      let base64Payload = evt.base64 || '';
+      if (!base64Payload) {
+        const cached = await readNativeCapturedTemplate();
+        if (cached?.exists && cached.base64) {
+          base64Payload = cached.base64;
+        }
+      }
+      if (!base64Payload) {
+        throw new Error('Captured Flipkart template file could not be read from cache.');
+      }
+
+      const res = await autoFillCapturedFlipkartTemplateBase64(base64Payload, rows);
+      const readyMsg = `✅ ${res.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`;
+      setBulkPipelineBanner({ text: readyMsg, tone: 'ready' });
+      setTemplateMapperResult(
+        `✅ Auto-Filled ${res.rowCount} rows into ${res.matchedHeaders.length}/${res.totalHeaders} columns (${res.sheetName}) → Cached + Saved to ${res.savedPath || 'Downloads/FLIPKART_BULK_READY.xlsx'}`
+      );
+      const ts = new Date().toLocaleTimeString();
+      setBulkSheetGeneratedAt(ts);
+      setBulkSheetCount(res.rowCount);
+      localStorage.setItem('al_bulk_sheet_at', ts);
+      localStorage.setItem('al_bulk_sheet_count', String(res.rowCount));
+      showToast(readyMsg, 'success');
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Auto-fill failed on captured Flipkart template.';
+      setBulkPipelineBanner({ text: `⚠️ ${errMsg}`, tone: 'info' });
+      void updateNativePipelineBanner(`⚠️ ${errMsg}`, 'info');
+      showToast(errMsg, 'warning');
+    } finally {
+      setTemplateMapperBusy(false);
+    }
+  };
+
+  // Sync Auto-Attach Ready Bulk File toggle (ON by default)
+  const handleToggleAutoAttachBulkFile = async (next: boolean) => {
+    setAutoAttachBulkFile(next);
+    localStorage.setItem('al_auto_attach_bulk', String(next));
+    await setNativeAutoAttachBulkFile(next);
+    showToast(
+      next
+        ? '✅ Auto-Attach Ready Bulk File: ON — Tapping "Upload File" on Flipkart auto-attaches FLIPKART_BULK_READY.xlsx!'
+        : 'Manual File Picker Mode: ON — Tapping "Upload File" opens Android file browser.',
+      'info'
+    );
+  };
+
+  // 1-CLICK ZERO-MANUAL PIPELINE: Host 4× 1200x1200 JPEGs -> Prepare N Variations + Cache .xlsx -> Jump to Flipkart Bulk Upload
+  const handleOneClickJumpToFlipkartBulkUpload = async () => {
+    if (!productName.trim() && generatedList.length === 0) {
+      showToast('Enter a Product Name (or upload a product photo) first!', 'warning');
+      return;
+    }
+    if (isPriceInvalid) {
+      showToast('Fix MRP / Selling Price first (Selling Price must be ≤ MRP).', 'warning');
+      return;
+    }
+
+    setBulkPipelineLaunching(true);
+    try {
+      // Step 1: Ensure 4 direct 1200x1200 .jpg HTTPS URLs are ready
+      let activeUrls = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u));
+      const hasAnyImage =
+        Boolean(baseImage) ||
+        aiStudioImagesRef.current.filter(Boolean).length > 0 ||
+        studioGalleryPreviews.some(Boolean);
+
+      if (activeUrls.length === 0 && hasAnyImage) {
+        setBulkPipelineBanner({
+          text: 'Uploading 4× 1200×1200 JPEG Studio Photos to Direct HTTPS Links...',
+          tone: 'filling',
+        });
+        const uploaded = await handleHostFourMasterImages();
+        if (uploaded && uploaded.length > 0) {
+          activeUrls = uploaded;
+        }
+      }
+
+      // Step 2: Prepare all N (5 to 500) unique product variations in memory & pre-cache FLIPKART_BULK_READY.xlsx
+      const rows = ensureBulkRowsForExport(activeUrls.length > 0 ? activeUrls : undefined);
+      setBulkPipelineBanner({
+        text: `Preparing ${rows.length} Unique Rows & Caching FLIPKART_BULK_READY.xlsx...`,
+        tone: 'filling',
+      });
+
+      const built = await generateFlipkartBulkXlsxBlob(
+        rows,
+        'Flipkart_Bulk_Listings',
+        'FLIPKART_BULK_READY.xlsx'
+      );
+      await saveReadyBulkExcelToNativeCache({
+        fileName: 'FLIPKART_BULK_READY.xlsx',
+        base64: built.base64,
+        rowCount: rows.length,
+        saveBackupToDownloads: true,
+        bannerText: `✅ ${rows.length} Rows Ready! Download Template to Auto-Fill OR Tap 'Upload File' to Auto-Attach!`,
+      });
+
+      const readyBanner = `✅ ${rows.length} Rows Ready! Tap 'Download Template' to Auto-Fill or 'Upload File' to Auto-Attach!`;
+      setBulkPipelineBanner({ text: readyBanner, tone: 'ready' });
+      const ts = new Date().toLocaleTimeString();
+      setBulkSheetGeneratedAt(ts);
+      setBulkSheetCount(rows.length);
+      localStorage.setItem('al_bulk_sheet_at', ts);
+      localStorage.setItem('al_bulk_sheet_count', String(rows.length));
+
+      // Step 3: Jump directly into Flipkart Seller Hub Add Bulk Listings screen in Desktop Chrome WebView
+      const targetUrl = 'https://seller.flipkart.com/index.html#dashboard/add-listings';
+      setPortalWebViewUrl(targetUrl);
+      setPortalWebViewMode('login');
+      setPortalWebViewStatus('Flipkart Bulk Upload · Zero-Manual Bridge');
+      setPortalWebViewReloadKey((k) => k + 1);
+
+      if (isNativeAndroidCapacitor()) {
+        const openedNative = await openNativeEmbeddedPortalWebView({
+          url: targetUrl,
+          mode: 'login',
+          storeHint: portalSessionStore || sellerAccountName,
+          desktopMode: portalWebViewDesktopMode,
+          autoSelectBulkTab: true,
+          expectedRowCount: rows.length,
+          autoAttachEnabled: autoAttachBulkFile,
+        });
+        if (openedNative) {
+          return;
+        }
+      }
+
+      setPortalLoginModalOpen(true);
+      showToast(readyBanner, 'success');
+    } catch {
+      showToast('Could not launch 1-Click Flipkart Bulk Upload. Please retry.', 'warning');
+    } finally {
+      setBulkPipelineLaunching(false);
+    }
+  };
 
   useEffect(() => {
     const unsubBack = subscribeAndroidHardwareBackButton(() => {
@@ -5236,6 +5424,9 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         mode: 'login',
         storeHint: portalSessionStore || sellerAccountName,
         desktopMode: portalWebViewDesktopMode,
+        autoSelectBulkTab: portalUrl.includes('add-listings'),
+        expectedRowCount: generatedList.length || totalCount || 5,
+        autoAttachEnabled: autoAttachBulkFile,
       });
       if (openedNative) {
         return;
@@ -5430,11 +5621,11 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
   };
 
   // 1. Upload 4 Studio Photos (1200x1200 JPEG) to Free Hosting & Copy Direct HTTPS Links
-  const handleHostFourMasterImages = async () => {
+  const handleHostFourMasterImages = async (): Promise<string[]> => {
     const hasAiPhotos = aiStudioImagesRef.current.filter(Boolean).length > 0 || studioGalleryPreviews.some(Boolean);
     if (!baseImage && !hasAiPhotos) {
       showToast('Upload or generate your 4 product photos first!', 'warning');
-      return;
+      return [];
     }
     setHostingImagesBusy(true);
     setHostingImagesStatus('Converting & uploading 4× 1200×1200 JPEG Studio Photos...');
@@ -5500,23 +5691,29 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
           'warning'
         );
       }
+      return validLinks;
     } catch {
       setHostingImagesStatus('Upload failed — add a free ImgBB key or paste 4 direct HTTPS links below.');
       showToast('Image upload failed; paste direct HTTPS links or add a free ImgBB key.', 'warning');
+      return [];
     } finally {
       setHostingImagesBusy(false);
     }
   };
 
   // Ensure all N (5 to 500) unique Flipkart bulk rows exist cleanly (uses generatedList or instantly synthesizes N unique rows!)
-  const ensureBulkRowsForExport = (): FlipkartBulkRowInput[] => {
+  const ensureBulkRowsForExport = (overrideUrls?: string[]): FlipkartBulkRowInput[] => {
+    const effectiveUrls = (overrideUrls || hostedImageUrls).filter((u) => /^https?:\/\//i.test(u));
     if (generatedList.length > 0) {
-      return buildBulkWorkbookRows([...generatedList].reverse());
+      return buildBulkWorkbookRows([...generatedList].reverse()).map((r) => ({
+        ...r,
+        imageUrls: effectiveUrls.length > 0 ? effectiveUrls : r.imageUrls,
+      }));
     }
     const count = Math.min(500, Math.max(1, totalCount || 5));
     const plan = buildSmartVariationPlan(count);
     const cleanBrand = brandName.trim() || 'Generic';
-    const validHostedUrls = hostedImageUrls.filter((u) => /^https?:\/\//i.test(u));
+    const validHostedUrls = effectiveUrls;
     const baseHighlights = highlights
       .split(',')
       .map((h) => h.trim())
@@ -5576,6 +5773,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       };
     });
   };
+  ensureBulkRowsRef.current = ensureBulkRowsForExport;
 
   // Import Flipkart Blank Template (.xls/.xlsx/.csv) & Auto-Fill -> FLIPKART_BULK_READY.xlsx
   const handleMapFlipkartOfficialTemplate = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -5594,6 +5792,10 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       const loc = res.savedPath || `Downloads/${res.fileName}`;
       const msg = `✅ Auto-Filled ${res.rowCount} rows into ${res.matchedHeaders.length}/${res.totalHeaders} columns (${res.sheetName}) → Saved ${loc}`;
       setTemplateMapperResult(msg);
+      setBulkPipelineBanner({
+        text: `✅ ${res.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`,
+        tone: 'ready',
+      });
       showToast(msg, 'success');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to read Flipkart template (.xls/.xlsx).';
@@ -5617,11 +5819,23 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         fileName: 'FLIPKART_BULK_READY.xlsx',
         shareOnMobile,
       });
+      // Also mirror into Android cacheDir so onShowFileChooser auto-attach works immediately
+      await saveReadyBulkExcelToNativeCache({
+        fileName: 'FLIPKART_BULK_READY.xlsx',
+        base64: res.base64,
+        rowCount: res.rowCount,
+        saveBackupToDownloads: false,
+        bannerText: `✅ ${res.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`,
+      });
       const ts = new Date().toLocaleTimeString();
       setBulkSheetGeneratedAt(ts);
       setBulkSheetCount(res.rowCount);
       localStorage.setItem('al_bulk_sheet_at', ts);
       localStorage.setItem('al_bulk_sheet_count', String(res.rowCount));
+      setBulkPipelineBanner({
+        text: `✅ ${res.rowCount} Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!`,
+        tone: 'ready',
+      });
       const destLabel =
         res.savedVia === 'android_downloads'
           ? `Saved to ${res.savedPath || 'Downloads/FLIPKART_BULK_READY.xlsx'}`
@@ -5629,7 +5843,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
           ? `Shared ${res.fileName}`
           : `Downloaded ${res.fileName}`;
       showToast(
-        `✅ ${destLabel} (${res.rowCount} unique Flipkart rows · Ready to Upload!)`,
+        `✅ ${destLabel} (${res.rowCount} unique Flipkart rows · Ready to Auto-Attach!)`,
         'success'
       );
     } catch {
@@ -7514,8 +7728,8 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                         </span>
                       )}
                     </div>
-                    <div className="grid grid-cols-6 gap-1.5 mb-2">
-                      {[5, 10, 25, 50, 100, 500].map((n) => (
+                    <div className="grid grid-cols-3 sm:grid-cols-5 gap-1.5 mb-2">
+                      {[5, 10, 15, 20, 25, 30, 50, 100, 500].map((n) => (
                         <button
                           type="button"
                           key={n}
@@ -7554,6 +7768,72 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                           className="hidden"
                         />
                       </label>
+                    </div>
+
+                    {/* 1-CLICK ZERO-MANUAL BULK PIPELINE LAUNCHER RIGHT BELOW BATCH SELECTOR */}
+                    <div className="mt-3 rounded-2xl bg-gradient-to-br from-emerald-950/75 via-slate-950 to-indigo-950/75 border border-emerald-400/45 p-3 space-y-2.5 shadow-[0_0_24px_rgba(16,185,129,0.16)]">
+                      <button
+                        type="button"
+                        onClick={handleOneClickJumpToFlipkartBulkUpload}
+                        disabled={bulkPipelineLaunching || isPriceInvalid}
+                        className="w-full min-h-[52px] px-4 py-3 rounded-xl bg-gradient-to-r from-emerald-500 via-teal-500 to-blue-600 hover:from-emerald-400 hover:via-teal-400 hover:to-blue-500 disabled:opacity-45 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-[0_0_22px_rgba(16,185,129,0.38)] transition-all cursor-pointer active:scale-[0.99]"
+                      >
+                        {bulkPipelineLaunching ? (
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                        ) : (
+                          <Rocket className="w-4 h-4 shrink-0" />
+                        )}
+                        <span>1-Click Jump to Flipkart Bulk Upload ({generatedList.length || totalCount} Rows)</span>
+                        <ArrowUpRight className="w-4 h-4 shrink-0" />
+                      </button>
+
+                      <div className="flex items-center justify-between gap-2 px-1">
+                        <label className="flex items-center gap-2 cursor-pointer text-[11px] font-bold text-slate-200">
+                          <input
+                            type="checkbox"
+                            checked={autoAttachBulkFile}
+                            onChange={(e) => handleToggleAutoAttachBulkFile(e.target.checked)}
+                            className="w-4 h-4 accent-emerald-500 shrink-0"
+                          />
+                          <span>Auto-Attach Ready Bulk File</span>
+                        </label>
+                        <span
+                          className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md border ${
+                            autoAttachBulkFile
+                              ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+                              : 'bg-slate-800 border-slate-700 text-slate-400'
+                          }`}
+                        >
+                          {autoAttachBulkFile ? 'Zero-Browse ON' : 'Manual Picker'}
+                        </span>
+                      </div>
+
+                      <p className="text-[10px] text-slate-300 leading-snug px-1">
+                        Auto-captures Flipkart&apos;s blank template on download → fills all{' '}
+                        <strong className="text-emerald-300">{generatedList.length || totalCount} rows</strong> + 4{' '}
+                        <span className="font-mono text-sky-300">.jpg</span> URLs in memory → auto-attaches{' '}
+                        <span className="font-mono text-emerald-300">FLIPKART_BULK_READY.xlsx</span> when you tap{' '}
+                        <strong className="text-white">Upload File</strong>.
+                      </p>
+
+                      {bulkPipelineBanner && (
+                        <div
+                          className={`rounded-xl px-3 py-2 text-[11px] font-extrabold border flex items-center gap-2 ${
+                            bulkPipelineBanner.tone === 'ready'
+                              ? 'bg-emerald-500/20 border-emerald-400/55 text-emerald-100'
+                              : bulkPipelineBanner.tone === 'filling'
+                              ? 'bg-amber-500/20 border-amber-400/55 text-amber-100'
+                              : 'bg-sky-500/15 border-sky-400/45 text-sky-100'
+                          }`}
+                        >
+                          {bulkPipelineBanner.tone === 'filling' ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-amber-300" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-300" />
+                          )}
+                          <span className="min-w-0 leading-snug">{bulkPipelineBanner.text}</span>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -9570,6 +9850,32 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
               </button>
             </div>
           </div>
+
+          {/* Non-Blocking Live Pipeline Banner (Template Capture -> Auto-Fill -> Auto-Attach Toggle) */}
+          {bulkPipelineBanner && (
+            <div
+              className={`px-3 py-2 flex items-center justify-between gap-2 text-xs font-extrabold border-b ${
+                bulkPipelineBanner.tone === 'ready'
+                  ? 'bg-emerald-900/95 border-emerald-400/50 text-emerald-50'
+                  : bulkPipelineBanner.tone === 'filling'
+                  ? 'bg-amber-900/95 border-amber-400/50 text-amber-50'
+                  : 'bg-blue-900/95 border-blue-400/50 text-blue-50'
+              }`}
+            >
+              <span className="min-w-0 truncate">{bulkPipelineBanner.text}</span>
+              <button
+                type="button"
+                onClick={() => handleToggleAutoAttachBulkFile(!autoAttachBulkFile)}
+                className={`px-2.5 py-1 rounded-lg text-[10px] font-extrabold border shrink-0 cursor-pointer ${
+                  autoAttachBulkFile
+                    ? 'bg-emerald-600 border-emerald-300/60 text-white'
+                    : 'bg-slate-800 border-slate-600 text-slate-200'
+                }`}
+              >
+                {autoAttachBulkFile ? 'Auto-Attach: ON' : 'Auto-Attach: OFF'}
+              </button>
+            </div>
+          )}
 
           {/* Unobstructed Full-Screen Seller Hub WebView */}
           <div className="relative flex-1 bg-white overflow-hidden">

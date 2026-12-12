@@ -55,7 +55,9 @@ import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -65,6 +67,8 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import org.json.JSONObject;
 
 @CapacitorPlugin(name = "FlipkartPortal")
 public class FlipkartPortalPlugin extends Plugin {
@@ -76,16 +80,66 @@ public class FlipkartPortalPlugin extends Plugin {
     private static final String MOBILE_CHROME_UA =
             "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
 
+    public static final String CAPTURED_TEMPLATE_FILENAME = "flipkart_blank_template.xlsx";
+    public static final String READY_BULK_FILENAME = "FLIPKART_BULK_READY.xlsx";
+    private static volatile boolean autoAttachReadyBulkFile = true;
+
+    public static boolean isAutoAttachBulkEnabled() {
+        return autoAttachReadyBulkFile;
+    }
+
+    public static void setAutoAttachBulkEnabled(boolean enabled) {
+        autoAttachReadyBulkFile = enabled;
+    }
+
+    public static boolean isFlipkartTemplateDownload(String url, String contentDisposition, String mimetype) {
+        String u = url != null ? url.toLowerCase() : "";
+        String cd = contentDisposition != null ? contentDisposition.toLowerCase() : "";
+        String mt = mimetype != null ? mimetype.toLowerCase() : "";
+        boolean isSpreadsheet =
+                u.contains(".xlsx") || u.contains(".xls") || u.contains(".csv")
+                        || cd.contains(".xlsx") || cd.contains(".xls") || cd.contains(".csv")
+                        || mt.contains("spreadsheet") || mt.contains("excel") || mt.contains("ms-excel") || mt.contains("csv")
+                        || u.contains("template") || u.contains("catalog") || u.contains("bulk");
+        boolean fromFlipkart = u.contains("flipkart.com") || u.contains("fkcdn") || u.contains("flixcart") || u.startsWith("blob:");
+        return isSpreadsheet && (fromFlipkart || cd.contains(".xls") || mt.contains("spreadsheet") || mt.contains("excel"));
+    }
+
+    public static boolean isImageOnlyFileChooser(WebChromeClient.FileChooserParams params) {
+        if (params == null) return false;
+        String[] types = params.getAcceptTypes();
+        if (types == null || types.length == 0) return false;
+        boolean sawImage = false;
+        for (String raw : types) {
+            if (raw == null || raw.trim().isEmpty()) return false;
+            String t = raw.trim().toLowerCase();
+            if (t.equals("*/*") || t.contains("xls") || t.contains("csv") || t.contains("sheet") || t.contains("excel") || t.contains("octet-stream")) {
+                return false;
+            }
+            if (t.startsWith("image/") || t.equals(".jpg") || t.equals(".jpeg") || t.equals(".png") || t.equals(".webp")) {
+                sawImage = true;
+            } else {
+                return false;
+            }
+        }
+        return sawImage;
+    }
+
     private Dialog portalDialog;
     private WebView portalWebView;
     private TextView statusLabel;
     private TextView autoFillPill;
+    private LinearLayout pipelineBannerRow;
+    private TextView pipelineBannerText;
+    private Button pipelineAutoAttachBtn;
     private Button pauseAutopilotBtn;
     private Button desktopModeBtn;
     private ProgressBar loadingBar;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean autoReturnTriggered = false;
     private boolean desktopModeEnabled = true;
+    private boolean autoSelectBulkTab = false;
+    private int expectedBulkRowCount = 5;
     private boolean autopilotPaused = false;
     private String currentMode = "browse";
     private String pendingAutoFillJson = "";
@@ -291,9 +345,124 @@ public class FlipkartPortalPlugin extends Plugin {
         view.evaluateJavascript(detectJs, null);
     }
 
-    // Auto-clicker intentionally disabled: keep Flipkart Seller Hub WebView 100% responsive for direct manual Bulk .xlsx upload
+    private void updateAutoAttachToggleUi(Activity activity) {
+        if (pipelineAutoAttachBtn == null || activity == null) return;
+        pipelineAutoAttachBtn.setText(autoAttachReadyBulkFile ? "Auto-Attach: ON" : "Auto-Attach: OFF");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(autoAttachReadyBulkFile ? "#047857" : "#334155"));
+        bg.setCornerRadius(dp(activity, 7));
+        bg.setStroke(dp(activity, 1), Color.parseColor(autoAttachReadyBulkFile ? "#6EE7B7" : "#64748B"));
+        pipelineAutoAttachBtn.setBackground(bg);
+        pipelineAutoAttachBtn.setTextColor(Color.WHITE);
+    }
+
+    private void showPipelineBanner(String message, String tone) {
+        mainHandler.post(() -> {
+            if (pipelineBannerRow == null || pipelineBannerText == null) return;
+            pipelineBannerRow.setVisibility(View.VISIBLE);
+            pipelineBannerText.setText(message);
+            if ("ready".equalsIgnoreCase(tone)) {
+                pipelineBannerRow.setBackgroundColor(Color.parseColor("#065F46"));
+                pipelineBannerText.setTextColor(Color.parseColor("#ECFDF5"));
+            } else if ("filling".equalsIgnoreCase(tone)) {
+                pipelineBannerRow.setBackgroundColor(Color.parseColor("#92400E"));
+                pipelineBannerText.setTextColor(Color.parseColor("#FEF3C7"));
+            } else {
+                pipelineBannerRow.setBackgroundColor(Color.parseColor("#1E3A8A"));
+                pipelineBannerText.setTextColor(Color.parseColor("#DBEAFE"));
+            }
+        });
+    }
+
+    private void notifyTemplateCapturedToApp(String path, String originalName, String base64, int byteLength) {
+        String fillingBanner = "Template Captured! Auto-Filling " + expectedBulkRowCount + " Rows & Image URLs...";
+        showPipelineBanner(fillingBanner, "filling");
+
+        JSObject payload = new JSObject();
+        payload.put("path", path);
+        payload.put("fileName", originalName != null ? originalName : CAPTURED_TEMPLATE_FILENAME);
+        payload.put("base64", base64 != null ? base64 : "");
+        payload.put("byteLength", byteLength);
+        notifyListeners("flipkartTemplateDownloaded", payload);
+
+        // Also dispatch standard CustomEvent('flipkartTemplateDownloaded') directly into the Capacitor WebView
+        mainHandler.post(() -> {
+            try {
+                if (getBridge() != null && getBridge().getWebView() != null) {
+                    JSONObject detail = new JSONObject();
+                    detail.put("path", path);
+                    detail.put("fileName", originalName != null ? originalName : CAPTURED_TEMPLATE_FILENAME);
+                    detail.put("base64", base64 != null ? base64 : "");
+                    detail.put("byteLength", byteLength);
+                    String js = "window.dispatchEvent(new CustomEvent('flipkartTemplateDownloaded', { detail: "
+                            + detail.toString() + " }));";
+                    getBridge().getWebView().evaluateJavascript(js, null);
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void injectBulkJumpAndBlobHook(WebView view) {
+        if (view == null) return;
+        String bulkJumpPart = autoSelectBulkTab
+                ? "if(!window.__alBulkTabSelectedOnce){" +
+                  "  var href=(window.location.href||'').toLowerCase();" +
+                  "  var clickBulk=function(){" +
+                  "    var nodes=Array.from(document.querySelectorAll('button,a,[role=\"button\"],[role=\"tab\"],div,span,li'));" +
+                  "    for(var i=0;i<nodes.length;i++){" +
+                  "      var el=nodes[i]; if(!el||el.children.length>3) continue;" +
+                  "      var t=(el.textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
+                  "      if(t==='add bulk listings'||t==='add listings in bulk'||t==='bulk listings'||t==='add multiple listings'){" +
+                  "        var target=el.closest('button,a,[role=\"button\"],[role=\"tab\"]')||el;" +
+                  "        window.__alBulkTabSelectedOnce=true; target.click(); return true;" +
+                  "      }" +
+                  "    }" +
+                  "    return false;" +
+                  "  };" +
+                  "  if(!clickBulk() && href.indexOf('listings-management')!==-1){" +
+                  "    var addBtn=Array.from(document.querySelectorAll('button,a')).find(function(b){" +
+                  "      var t=(b.textContent||'').replace(/\\s+/g,' ').trim().toLowerCase();" +
+                  "      return t==='add new listing'||t==='add listing'||t==='add listings';" +
+                  "    });" +
+                  "    if(addBtn){ addBtn.click(); setTimeout(clickBulk, 700); }" +
+                  "  }" +
+                  "}"
+                : "";
+
+        // Lightweight blob: download hook so client-side Blob Excel templates from Flipkart are also captured seamlessly
+        String blobHookJs =
+                "(function(){try{" +
+                bulkJumpPart +
+                "if(window.__alBlobDownloadHookInstalled) return;" +
+                "window.__alBlobDownloadHookInstalled = true;" +
+                "var origClick = HTMLAnchorElement.prototype.click;" +
+                "HTMLAnchorElement.prototype.click = function(){" +
+                "  try{" +
+                "    var href = this.getAttribute('href') || this.href || '';" +
+                "    var dl = this.getAttribute('download') || 'flipkart_blank_template.xlsx';" +
+                "    if(href.indexOf('blob:')===0 && /\\.(xlsx|xls|csv)$/i.test(dl)){" +
+                "      fetch(href).then(function(r){return r.blob();}).then(function(b){" +
+                "        var fr=new FileReader();" +
+                "        fr.onloadend=function(){" +
+                "          var res=String(fr.result||''); var idx=res.indexOf(',');" +
+                "          if(idx>0 && window.FlipkartPortalBridge && window.FlipkartPortalBridge.onBlobTemplateCaptured){" +
+                "            window.FlipkartPortalBridge.onBlobTemplateCaptured(res.slice(idx+1), dl);" +
+                "          }" +
+                "        };" +
+                "        fr.readAsDataURL(b);" +
+                "      }).catch(function(){});" +
+                "    }" +
+                "  }catch(e){}" +
+                "  return origClick.apply(this, arguments);" +
+                "};" +
+                "}catch(e){}})();";
+        view.evaluateJavascript(blobHookJs, null);
+    }
+
+    // Auto-clicker intentionally disabled: keep Flipkart Seller Hub WebView 100% responsive for direct 1-Click Bulk .xlsx upload
     private void injectAutoFillPayloadWithObserver(WebView view, String payloadJson) {
-        // No synthetic clicks or overlays
+        // No synthetic form auto-clicker
     }
 
     private class PortalJsBridge {
@@ -390,6 +559,26 @@ public class FlipkartPortalPlugin extends Plugin {
         public void onAutoFillProgress(int filledFields, int attachedImages, String sku) {
             onAutoFillProgress(filledFields, attachedImages, sku, "", 0, false);
         }
+
+        @JavascriptInterface
+        public void onBlobTemplateCaptured(String base64, String fileName) {
+            if (base64 == null || base64.isEmpty()) return;
+            Context ctx = getContext();
+            if (ctx == null) return;
+            new Thread(() -> {
+                try {
+                    byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                    if (bytes.length == 0) return;
+                    File cacheFile = new File(ctx.getCacheDir(), CAPTURED_TEMPLATE_FILENAME);
+                    try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    notifyTemplateCapturedToApp(cacheFile.getAbsolutePath(), fileName, base64, bytes.length);
+                } catch (Exception ignored) {
+                }
+            }).start();
+        }
     }
 
     @PluginMethod
@@ -402,6 +591,9 @@ public class FlipkartPortalPlugin extends Plugin {
         final int totalListings = call.getInt("totalListings", 1);
         final String storeHint = call.getString("storeHint", "");
         final boolean requestDesktop = call.getBoolean("desktopMode", true);
+        final boolean requestAutoSelectBulk = call.getBoolean("autoSelectBulkTab", false);
+        final int requestRowCount = call.getInt("expectedRowCount", 5);
+        final boolean requestAutoAttach = call.getBoolean("autoAttachEnabled", autoAttachReadyBulkFile);
 
         Activity activity = getActivity();
         if (activity == null) {
@@ -416,6 +608,9 @@ public class FlipkartPortalPlugin extends Plugin {
 
             autoReturnTriggered = false;
             desktopModeEnabled = requestDesktop;
+            autoSelectBulkTab = requestAutoSelectBulk;
+            expectedBulkRowCount = Math.max(1, requestRowCount);
+            autoAttachReadyBulkFile = requestAutoAttach;
             currentMode = mode;
             pendingAutoFillJson = autoFillPayload != null ? autoFillPayload : "";
             pendingAutoFillScript = autoFillScript != null ? autoFillScript : "";
@@ -539,6 +734,67 @@ public class FlipkartPortalPlugin extends Plugin {
             loadingBar.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(activity, 3)));
             root.addView(loadingBar);
 
+            // Compact Non-Blocking Top Pipeline Banner (shows Template Capture -> Auto-Fill -> Auto-Attach status + Toggle)
+            pipelineBannerRow = new LinearLayout(activity);
+            pipelineBannerRow.setOrientation(LinearLayout.HORIZONTAL);
+            pipelineBannerRow.setGravity(Gravity.CENTER_VERTICAL);
+            pipelineBannerRow.setPadding(dp(activity, 10), dp(activity, 6), dp(activity, 8), dp(activity, 6));
+            pipelineBannerRow.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ));
+
+            pipelineBannerText = new TextView(activity);
+            pipelineBannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            pipelineBannerText.setTypeface(Typeface.DEFAULT_BOLD);
+            pipelineBannerText.setMaxLines(2);
+            LinearLayout.LayoutParams bannerTxtParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            bannerTxtParams.setMargins(0, 0, dp(activity, 6), 0);
+            pipelineBannerText.setLayoutParams(bannerTxtParams);
+
+            pipelineAutoAttachBtn = new Button(activity);
+            pipelineAutoAttachBtn.setAllCaps(false);
+            pipelineAutoAttachBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+            pipelineAutoAttachBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            pipelineAutoAttachBtn.setPadding(dp(activity, 8), dp(activity, 3), dp(activity, 8), dp(activity, 3));
+            pipelineAutoAttachBtn.setMinHeight(dp(activity, 28));
+            pipelineAutoAttachBtn.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 28)
+            ));
+            updateAutoAttachToggleUi(activity);
+            pipelineAutoAttachBtn.setOnClickListener(v -> {
+                autoAttachReadyBulkFile = !autoAttachReadyBulkFile;
+                updateAutoAttachToggleUi(activity);
+                JSObject evt = new JSObject();
+                evt.put("enabled", autoAttachReadyBulkFile);
+                notifyListeners("autoAttachToggled", evt);
+                Toast.makeText(
+                        activity,
+                        autoAttachReadyBulkFile
+                                ? "Auto-Attach Ready Bulk File: ON"
+                                : "Auto-Attach OFF (Manual File Picker)",
+                        Toast.LENGTH_SHORT
+                ).show();
+            });
+
+            pipelineBannerRow.addView(pipelineBannerText);
+            pipelineBannerRow.addView(pipelineAutoAttachBtn);
+
+            File preBuiltReadyFile = new File(activity.getCacheDir(), READY_BULK_FILENAME);
+            if (preBuiltReadyFile.exists() && preBuiltReadyFile.length() > 0) {
+                pipelineBannerRow.setVisibility(View.VISIBLE);
+                pipelineBannerRow.setBackgroundColor(Color.parseColor("#065F46"));
+                pipelineBannerText.setTextColor(Color.parseColor("#ECFDF5"));
+                pipelineBannerText.setText("✅ " + expectedBulkRowCount + " Rows Ready! Download Template to Auto-Fill OR Tap 'Upload File' to Auto-Attach!");
+            } else if (autoSelectBulkTab) {
+                pipelineBannerRow.setVisibility(View.VISIBLE);
+                pipelineBannerRow.setBackgroundColor(Color.parseColor("#1E3A8A"));
+                pipelineBannerText.setTextColor(Color.parseColor("#DBEAFE"));
+                pipelineBannerText.setText("1-Click Bulk Bridge Active · Tap 'Download Template' on Flipkart to Auto-Fill " + expectedBulkRowCount + " Rows!");
+            } else {
+                pipelineBannerRow.setVisibility(View.GONE);
+            }
+            root.addView(pipelineBannerRow);
+
             // Clean Full-Screen WebView Container (ZERO blocking Autopilot overlays!)
             FrameLayout webContainer = new FrameLayout(activity);
             webContainer.setLayoutParams(new LinearLayout.LayoutParams(
@@ -603,6 +859,28 @@ public class FlipkartPortalPlugin extends Plugin {
                         ValueCallback<Uri[]> filePathCallback,
                         FileChooserParams fileChooserParams
                 ) {
+                    // 1-Click Auto-Attach: Pass FLIPKART_BULK_READY.xlsx directly without manual folder browsing!
+                    File readyExcel = new File(activity.getCacheDir(), READY_BULK_FILENAME);
+                    boolean isImageOnly = isImageOnlyFileChooser(fileChooserParams);
+                    if (!isImageOnly && autoAttachReadyBulkFile && readyExcel.exists() && readyExcel.length() > 0) {
+                        filePathCallback.onReceiveValue(new Uri[]{Uri.fromFile(readyExcel)});
+                        showPipelineBanner(
+                                "✅ Auto-Attached " + READY_BULK_FILENAME + " (" + expectedBulkRowCount + " Rows)! Review & Submit on Flipkart.",
+                                "ready"
+                        );
+                        Toast.makeText(
+                                activity,
+                                "✅ Auto-Attached " + READY_BULK_FILENAME,
+                                Toast.LENGTH_SHORT
+                        ).show();
+                        JSObject evt = new JSObject();
+                        evt.put("fileName", READY_BULK_FILENAME);
+                        evt.put("path", readyExcel.getAbsolutePath());
+                        evt.put("rowCount", expectedBulkRowCount);
+                        notifyListeners("bulkFileAutoAttached", evt);
+                        return true;
+                    }
+
                     if (pendingFilePathCallback != null) {
                         pendingFilePathCallback.onReceiveValue(null);
                     }
@@ -631,10 +909,75 @@ public class FlipkartPortalPlugin extends Plugin {
                 }
             });
 
-            // Allow downloading Flipkart's blank .xls / .xlsx template directly into the phone's Downloads folder
+            // Native DownloadListener: Silently capture Flipkart's blank .xls/.xlsx/.csv template into cache & trigger SheetJS auto-fill!
             portalWebView.setDownloadListener((url, userAgent, contentDisposition, mimetype, contentLength) -> {
+                final String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
+                if (isFlipkartTemplateDownload(url, contentDisposition, mimetype)) {
+                    showPipelineBanner("Template Captured! Auto-Filling " + expectedBulkRowCount + " Rows & Image URLs...", "filling");
+                    final String cookies = CookieManager.getInstance().getCookie(url);
+                    final String ua = desktopModeEnabled ? DESKTOP_CHROME_UA : (userAgent != null ? userAgent : DESKTOP_CHROME_UA);
+                    new Thread(() -> {
+                        HttpURLConnection conn = null;
+                        try {
+                            URL target = new URL(url);
+                            conn = (HttpURLConnection) target.openConnection();
+                            conn.setRequestMethod("GET");
+                            conn.setConnectTimeout(15000);
+                            conn.setReadTimeout(25000);
+                            conn.setInstanceFollowRedirects(true);
+                            conn.setRequestProperty("User-Agent", ua);
+                            if (cookies != null && !cookies.isEmpty()) {
+                                conn.setRequestProperty("Cookie", cookies);
+                            }
+                            conn.setRequestProperty("Referer", FLIPKART_ORIGIN + "/");
+
+                            int code = conn.getResponseCode();
+                            if (code >= 200 && code < 300) {
+                                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                try (InputStream is = conn.getInputStream()) {
+                                    byte[] buf = new byte[8192];
+                                    int read;
+                                    while ((read = is.read(buf)) != -1) {
+                                        baos.write(buf, 0, read);
+                                    }
+                                }
+                                byte[] bytes = baos.toByteArray();
+                                if (bytes.length > 0) {
+                                    File cacheTemplate = new File(activity.getCacheDir(), CAPTURED_TEMPLATE_FILENAME);
+                                    try (FileOutputStream fos = new FileOutputStream(cacheTemplate)) {
+                                        fos.write(bytes);
+                                        fos.flush();
+                                    }
+                                    String base64 = Base64.encodeToString(bytes, Base64.NO_WRAP);
+                                    notifyTemplateCapturedToApp(cacheTemplate.getAbsolutePath(), fileName, base64, bytes.length);
+                                    return;
+                                }
+                            }
+                        } catch (Exception ignored) {
+                        } finally {
+                            if (conn != null) conn.disconnect();
+                        }
+
+                        // Fallback to Android DownloadManager if direct stream failed
+                        mainHandler.post(() -> {
+                            try {
+                                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
+                                if (cookies != null && !cookies.isEmpty()) req.addRequestHeader("Cookie", cookies);
+                                req.addRequestHeader("User-Agent", ua);
+                                req.setTitle(fileName);
+                                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                                req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
+                                DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
+                                if (dm != null) dm.enqueue(req);
+                            } catch (Exception ignored2) {
+                            }
+                        });
+                    }).start();
+                    return;
+                }
+
+                // Standard downloads (non-template files)
                 try {
-                    String fileName = URLUtil.guessFileName(url, contentDisposition, mimetype);
                     DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
                     String cookies = CookieManager.getInstance().getCookie(url);
                     if (cookies != null && !cookies.isEmpty()) {
@@ -642,7 +985,7 @@ public class FlipkartPortalPlugin extends Plugin {
                     }
                     req.addRequestHeader("User-Agent", desktopModeEnabled ? DESKTOP_CHROME_UA : userAgent);
                     req.setTitle(fileName);
-                    req.setDescription("Downloading Flipkart Seller Hub template...");
+                    req.setDescription("Downloading from Flipkart Seller Hub...");
                     req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
                     req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName);
                     DownloadManager dm = (DownloadManager) activity.getSystemService(Context.DOWNLOAD_SERVICE);
@@ -670,6 +1013,7 @@ public class FlipkartPortalPlugin extends Plugin {
                     super.doUpdateVisitedHistory(view, url, isReload);
                     if (url != null) lastVisitedUrl = url;
                     injectDesktopViewportAndTelemetry(view);
+                    injectBulkJumpAndBlobHook(view);
                 }
 
                 @Override
@@ -679,6 +1023,7 @@ public class FlipkartPortalPlugin extends Plugin {
                     if (loadingBar != null) loadingBar.setVisibility(View.GONE);
                     CookieManager.getInstance().flush();
                     injectDesktopViewportAndTelemetry(view);
+                    injectBulkJumpAndBlobHook(view);
                 }
             });
 
@@ -1189,6 +1534,174 @@ public class FlipkartPortalPlugin extends Plugin {
                 call.resolve(res);
             }
         }).start();
+    }
+
+    @PluginMethod
+    public void saveReadyBulkExcelToCache(PluginCall call) {
+        final String fileName = call.getString("fileName", READY_BULK_FILENAME);
+        final String base64 = call.getString("base64", "");
+        final int rowCount = call.getInt("rowCount", expectedBulkRowCount);
+        final boolean saveBackupToDownloads = call.getBoolean("saveBackupToDownloads", true);
+        final String bannerText = call.getString(
+                "bannerText",
+                "✅ " + rowCount + " Rows Auto-Filled! Tap 'Upload File' on Flipkart — File Will Auto-Attach!"
+        );
+
+        if (base64 == null || base64.isEmpty()) {
+            JSObject res = new JSObject();
+            res.put("saved", false);
+            res.put("reason", "Empty Excel base64 payload");
+            call.resolve(res);
+            return;
+        }
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject res = new JSObject();
+            res.put("saved", false);
+            res.put("reason", "Context unavailable");
+            call.resolve(res);
+            return;
+        }
+
+        expectedBulkRowCount = Math.max(1, rowCount);
+
+        new Thread(() -> {
+            try {
+                byte[] bytes = Base64.decode(base64, Base64.DEFAULT);
+                File cacheFile = new File(ctx.getCacheDir(), READY_BULK_FILENAME);
+                try (FileOutputStream fos = new FileOutputStream(cacheFile)) {
+                    fos.write(bytes);
+                    fos.flush();
+                }
+
+                String downloadsPath = "";
+                if (saveBackupToDownloads) {
+                    try {
+                        String mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            ContentValues values = new ContentValues();
+                            values.put(MediaStore.Downloads.DISPLAY_NAME, fileName);
+                            values.put(MediaStore.Downloads.MIME_TYPE, mime);
+                            values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                            Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                            if (uri != null) {
+                                try (OutputStream os = ctx.getContentResolver().openOutputStream(uri)) {
+                                    if (os != null) {
+                                        os.write(bytes);
+                                        os.flush();
+                                    }
+                                }
+                                downloadsPath = "Downloads/" + fileName;
+                            }
+                        } else {
+                            File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                            if (dlDir != null && !dlDir.exists()) dlDir.mkdirs();
+                            File outFile = new File(dlDir, fileName);
+                            try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                                fos.write(bytes);
+                                fos.flush();
+                            }
+                            downloadsPath = outFile.getAbsolutePath();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                showPipelineBanner(bannerText, "ready");
+
+                JSObject res = new JSObject();
+                res.put("saved", true);
+                res.put("cachePath", cacheFile.getAbsolutePath());
+                res.put("downloadsPath", downloadsPath);
+                res.put("sizeBytes", bytes.length);
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject res = new JSObject();
+                res.put("saved", false);
+                res.put("reason", e.getMessage());
+                call.resolve(res);
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void setAutoAttachBulkFile(PluginCall call) {
+        final boolean enabled = call.getBoolean("enabled", true);
+        autoAttachReadyBulkFile = enabled;
+        mainHandler.post(() -> {
+            Activity act = getActivity();
+            if (act != null) updateAutoAttachToggleUi(act);
+            JSObject res = new JSObject();
+            res.put("enabled", autoAttachReadyBulkFile);
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void getReadyBulkCacheStatus(PluginCall call) {
+        Context ctx = getContext();
+        File readyFile = ctx != null ? new File(ctx.getCacheDir(), READY_BULK_FILENAME) : null;
+        boolean exists = readyFile != null && readyFile.exists() && readyFile.length() > 0;
+        JSObject res = new JSObject();
+        res.put("exists", exists);
+        res.put("path", readyFile != null ? readyFile.getAbsolutePath() : "");
+        res.put("sizeBytes", exists ? readyFile.length() : 0);
+        res.put("autoAttachEnabled", autoAttachReadyBulkFile);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void readCapturedTemplateFromCache(PluginCall call) {
+        Context ctx = getContext();
+        if (ctx == null) {
+            JSObject res = new JSObject();
+            res.put("exists", false);
+            call.resolve(res);
+            return;
+        }
+        new Thread(() -> {
+            try {
+                File cacheFile = new File(ctx.getCacheDir(), CAPTURED_TEMPLATE_FILENAME);
+                if (!cacheFile.exists() || cacheFile.length() == 0) {
+                    JSObject res = new JSObject();
+                    res.put("exists", false);
+                    call.resolve(res);
+                    return;
+                }
+                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                try (FileInputStream fis = new FileInputStream(cacheFile)) {
+                    byte[] buf = new byte[8192];
+                    int read;
+                    while ((read = fis.read(buf)) != -1) {
+                        baos.write(buf, 0, read);
+                    }
+                }
+                byte[] bytes = baos.toByteArray();
+                JSObject res = new JSObject();
+                res.put("exists", true);
+                res.put("path", cacheFile.getAbsolutePath());
+                res.put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP));
+                res.put("byteLength", bytes.length);
+                call.resolve(res);
+            } catch (Exception e) {
+                JSObject res = new JSObject();
+                res.put("exists", false);
+                res.put("reason", e.getMessage());
+                call.resolve(res);
+            }
+        }).start();
+    }
+
+    @PluginMethod
+    public void updatePipelineBanner(PluginCall call) {
+        final String text = call.getString("text", "");
+        final String tone = call.getString("tone", "info");
+        if (text != null && !text.isEmpty()) {
+            showPipelineBanner(text, tone);
+        }
+        JSObject res = new JSObject();
+        res.put("updated", true);
+        call.resolve(res);
     }
 
     @PluginMethod
