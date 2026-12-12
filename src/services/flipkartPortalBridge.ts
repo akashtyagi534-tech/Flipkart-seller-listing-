@@ -57,7 +57,8 @@ interface NativeFlipkartPortalPlugin {
     listingIndex?: number;
     totalListings?: number;
     storeHint?: string;
-  }) => Promise<{ opened: boolean; mode: string }>;
+    desktopMode?: boolean;
+  }) => Promise<{ opened: boolean; mode: string; desktopMode?: boolean }>;
   getCapturedSession: () => Promise<PortalSessionCapture>;
   verifySession: () => Promise<VerifySessionResult>;
   directPortalUpload: (opts: {
@@ -114,6 +115,7 @@ export async function openNativeEmbeddedPortalWebView(opts: {
   listingIndex?: number;
   totalListings?: number;
   storeHint?: string;
+  desktopMode?: boolean;
 }): Promise<boolean> {
   try {
     const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
@@ -125,6 +127,7 @@ export async function openNativeEmbeddedPortalWebView(opts: {
       listingIndex: opts.listingIndex ?? 1,
       totalListings: opts.totalListings ?? 1,
       storeHint: opts.storeHint ?? '',
+      desktopMode: opts.desktopMode !== false,
     });
     return true;
   } catch {
@@ -250,8 +253,9 @@ export function subscribeAndroidHardwareBackButton(onBack: () => void): () => vo
 }
 
 /**
- * Generates the comprehensive Flipkart Seller Hub Live Auto-Injector JS snippet
- * that populates all catalog fields AND attaches all 4 generated image blobs via DataTransfer.
+ * Generates the MutationObserver-backed Flipkart Desktop Seller Hub Live Auto-Injector JS snippet
+ * that waits until the desktop Add New Listing form inputs mount, then populates all catalog fields
+ * AND attaches all 4 generated AI image blobs via DataTransfer.
  */
 export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillPayload): string {
   const safePayload = {
@@ -264,7 +268,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     if (val === undefined || val === null || val === '') return false;
     for (const s of selectors) {
       const el = document.querySelector(s);
-      if (el) {
+      if (el && !el.disabled && el.offsetParent !== null) {
         const proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
         setter ? setter.call(el, String(val)) : (el.value = String(val));
@@ -276,37 +280,54 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     }
     return false;
   };
-  fill(['input[name*="sku" i]', 'input[placeholder*="SKU" i]'], d.sku);
-  fill(['input[name*="title" i]', 'input[placeholder*="Title" i]', 'input[placeholder*="Product Name" i]'], d.title);
-  fill(['input[name*="brand" i]', 'input[placeholder*="Brand" i]'], d.brand);
-  fill(['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'], d.mrp);
-  fill(['input[name*="selling" i]', 'input[name*="price" i]', 'input[placeholder*="Selling Price" i]'], d.sellingPrice);
-  fill(['input[name*="stock" i]', 'input[name*="inventory" i]', 'input[placeholder*="Stock" i]'], d.stock);
-  fill(['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'], d.hsn);
-  fill(['input[name*="gst" i]', 'input[name*="tax" i]'], d.gst);
-  fill(['input[name*="weight" i]'], d.weight);
-  fill(['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'], d.description);
-  fill(['input[name*="keyword" i]', 'textarea[name*="keyword" i]'], d.keywords);
+  const tryInject = () => {
+    let filled = 0;
+    if (fill(['input[name*="sku" i]', 'input[placeholder*="SKU" i]', 'input[id*="sku" i]'], d.sku)) filled++;
+    if (fill(['input[name*="title" i]', 'input[placeholder*="Title" i]', 'input[placeholder*="Product Name" i]'], d.title)) filled++;
+    if (fill(['input[name*="brand" i]', 'input[placeholder*="Brand" i]'], d.brand)) filled++;
+    if (fill(['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'], d.mrp)) filled++;
+    if (fill(['input[name*="selling" i]', 'input[name*="price" i]', 'input[placeholder*="Selling Price" i]'], d.sellingPrice)) filled++;
+    if (fill(['input[name*="stock" i]', 'input[name*="inventory" i]', 'input[placeholder*="Stock" i]'], d.stock)) filled++;
+    if (fill(['input[name*="hsn" i]', 'input[placeholder*="HSN" i]'], d.hsn)) filled++;
+    if (fill(['input[name*="gst" i]', 'input[name*="tax" i]'], d.gst)) filled++;
+    if (fill(['input[name*="weight" i]'], d.weight)) filled++;
+    if (fill(['textarea[name*="desc" i]', 'textarea[placeholder*="Description" i]'], d.description)) filled++;
+    if (fill(['input[name*="keyword" i]', 'textarea[name*="keyword" i]'], d.keywords)) filled++;
 
-  if (Array.isArray(d.images) && d.images.length > 0 && typeof DataTransfer !== 'undefined') {
-    const dt = new DataTransfer();
-    d.images.forEach((dataUrl, idx) => {
-      if (!dataUrl || !dataUrl.includes(',')) return;
-      const [meta, b64] = dataUrl.split(',');
-      const mime = (meta.match(/:(.*?);/) || [])[1] || 'image/jpeg';
-      const bin = atob(b64);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      dt.items.add(new File([bytes], 'flipkart-angle-' + (idx + 1) + '.jpg', { type: mime }));
-    });
-    document.querySelectorAll('input[type="file"]').forEach((input) => {
-      try {
-        input.files = dt.files;
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-      } catch {}
-    });
-  }
-  console.log('Auto-Lister Pro Max: Injected fields + ' + d.images.length + ' image blobs via DataTransfer for', d.sku);
+    let attached = 0;
+    const fileInputs = document.querySelectorAll('input[type="file"]');
+    if (Array.isArray(d.images) && d.images.length > 0 && fileInputs.length > 0 && typeof DataTransfer !== 'undefined') {
+      const dt = new DataTransfer();
+      d.images.forEach((dataUrl, idx) => {
+        if (!dataUrl || !dataUrl.includes(',')) return;
+        const [meta, b64] = dataUrl.split(',');
+        const mime = (meta.match(/:(.*?);/) || [])[1] || 'image/jpeg';
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        dt.items.add(new File([bytes], 'flipkart-studio-' + (idx + 1) + '.jpg', { type: mime }));
+        attached++;
+      });
+      fileInputs.forEach((input) => {
+        try {
+          input.files = dt.files;
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        } catch {}
+      });
+    }
+    if (filled > 0 || attached > 0) {
+      console.log('Auto-Lister Pro Max: Injected ' + filled + ' desktop fields + ' + attached + ' AI images for', d.sku);
+      return true;
+    }
+    return false;
+  };
+
+  if (tryInject()) return;
+  const observer = new MutationObserver(() => {
+    if (tryInject()) observer.disconnect();
+  });
+  if (document.body) observer.observe(document.body, { childList: true, subtree: true });
+  setTimeout(() => observer.disconnect(), 30000);
 })();`;
 }

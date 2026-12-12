@@ -1,5 +1,5 @@
 // Auto-Lister Pro AI Studio — Zero-Reinstall OTA Service Worker (skipWaiting + clientsClaim)
-const CACHE_NAME = 'autolister-pro-ota-v5.2';
+const CACHE_NAME = 'autolister-pro-ota-v5.3';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

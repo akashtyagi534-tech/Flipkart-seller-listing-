@@ -1,7 +1,7 @@
 {
-  "version": "5.2",
-  "buildId": "2026.12.11.52",
-  "buildTimestamp": 1796977200000,
+  "version": "5.3",
+  "buildId": "2026.12.11.53",
+  "buildTimestamp": 1796980800000,
   "channel": "Live",
-  "notes": "Embedded In-App Flipkart WebView (Zero External Chrome), Sticky Back-to-App Top Bar, Hardware Back Intercept, Auto Cookie/CSRF Sync & 1.5s Auto-Return, Direct 4-Image Portal Upload + Live DataTransfer Auto-Injector"
+  "notes": "Desktop Chrome 131 User-Agent + 1280px Viewport Fix (Desktop Mode: ON badge), Real 4-Style Gemini Vision AI Photo Engine (Studio Hero, 45° Editorial, Benefits Infographic, Lifestyle), and MutationObserver 4-Image DataTransfer Auto-Injector"
 }

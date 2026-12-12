@@ -73,10 +73,10 @@ jobs:
           # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
           APP_GRADLE="android/app/build.gradle"
           if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
-            sed -i 's|versionName "1.0"|versionName "5.2"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+            sed -i 's|versionName "1.0"|versionName "5.3"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
           fi
 
-          # Copy native FlipkartPortalPlugin (Embedded Modal WebView + CookieManager + CSRF + 4-Image DataTransfer Auto-Injector)
+          # Copy native FlipkartPortalPlugin (Desktop Chrome 131 UA + 1280px Viewport + MutationObserver 4-Image DataTransfer Auto-Injector)
           PKG_DIR="android/app/src/main/java/com/autolister/pro/ai"
           mkdir -p "$PKG_DIR"
           cp android-native/FlipkartPortalPlugin.java "$PKG_DIR/FlipkartPortalPlugin.java"
@@ -91,6 +91,9 @@ jobs:
           import com.getcapacitor.BridgeActivity;
 
           public class MainActivity extends BridgeActivity {
+              private static final String DESKTOP_CHROME_UA =
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
               @Override
               public void onCreate(Bundle savedInstanceState) {
                   registerPlugin(FlipkartPortalPlugin.class);
@@ -100,6 +103,7 @@ jobs:
                   if (getBridge() != null && getBridge().getWebView() != null) {
                       cookieManager.setAcceptThirdPartyCookies(getBridge().getWebView(), true);
                       WebSettings settings = getBridge().getWebView().getSettings();
+                      settings.setUserAgentString(DESKTOP_CHROME_UA);
                       settings.setDomStorageEnabled(true);
                       settings.setDatabaseEnabled(true);
                       settings.setJavaScriptEnabled(true);
@@ -205,22 +209,23 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: android-apk-build-${{ github.run_number }}
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          path: release-assets/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk
+          compression-level: 0
           retention-days: 30
 
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.2.${{ github.run_number }}
-          name: Auto-Lister Pro Max v5.2 (Build #${{ github.run_number }})
+          tag_name: v5.3.${{ github.run_number }}
+          name: Auto-Lister Pro Max v5.3 (Build #${{ github.run_number }})
           body: |
             Automated 64-bit CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
 
-            - **Embedded In-App WebView (Zero External Chrome / Zero Trap)**: Full-screen modal Flipkart Seller Hub WebView with sticky **← Back to App & Save Session** bar, Reload & Close controls, and Android hardware Back button intercept.
-            - **Auto-Login Detection & 1.5s Auto-Return**: Automatically captures persistent `CookieManager` cookies + CSRF token & returns directly to Listing Studio.
-            - **Direct 4-Image Portal Upload + Live WebView DataTransfer Auto-Injector**: Attempts session-authenticated portal upload and seamlessly falls back to live WebView field + 4-image `DataTransfer` injection with floating progress pill.
-            - **3 Practical Free AIs Vault**: Google Gemini, OpenRouter Free & Groq Free with 429 auto-rotation, Direct MRP/Selling Price only & Smart Variation Brain.
-            - **Android 64-Bit APK**: Download `app-debug.apk` or `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
+            - **Desktop Chrome 131 User-Agent + 1280px Viewport Fix**: Eliminates Flipkart Seller Hub's *"We will be back soon / Request desktop site"* block with a visible **Desktop Mode: ON** toggle on the floating WebView top control bar.
+            - **Real 4-Style Gemini Vision AI Photo Engine (1000×1000)**: Generates 4 genuinely distinct commercial product images using your Gemini API keys with 429 rotation — Studio Hero (`#FFFFFF` QC), 45° Luxury Editorial, Benefits Infographic Poster, and Real-Life Lifestyle Action Scene.
+            - **MutationObserver 4-Image DataTransfer Auto-Injector**: Waits until Flipkart's desktop Add New Listing inputs render, then attaches all 4 AI photos plus Title, SKU, HSN, MRP, Selling Price & Description.
+            - **3 Practical Free AIs Vault**: Google Gemini, OpenRouter Free & Groq Free with automatic key rotation, Direct MRP/Selling Price only & Smart Variation Brain.
+            - **Android 64-Bit APK (Direct Install — No Unzip Needed)**: Download `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
             release-assets/app-debug.apk
@@ -229,3 +234,12 @@ jobs:
           prerelease: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Add Direct 1-Tap APK Download Link to Summary
+        run: |
+          echo "### ✅ Android APK Ready (No Unzip Needed!)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Tap below on your phone to download and install the direct \`.apk\` file without extracting any \`.zip\`:" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v5.3.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Open GitHub Releases Page](https://github.com/${{ github.repository }}/releases/latest)**" >> "$GITHUB_STEP_SUMMARY"
