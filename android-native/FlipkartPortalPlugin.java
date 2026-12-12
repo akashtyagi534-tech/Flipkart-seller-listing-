@@ -2,12 +2,14 @@ package com.autolister.pro.ai;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
@@ -60,11 +62,13 @@ public class FlipkartPortalPlugin extends Plugin {
     private WebView portalWebView;
     private TextView statusLabel;
     private TextView autoFillPill;
+    private Button pauseAutopilotBtn;
     private Button desktopModeBtn;
     private ProgressBar loadingBar;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private boolean autoReturnTriggered = false;
     private boolean desktopModeEnabled = true;
+    private boolean autopilotPaused = false;
     private String currentMode = "login";
     private String pendingAutoFillJson = "";
     private String pendingAutoFillScript = "";
@@ -113,6 +117,23 @@ public class FlipkartPortalPlugin extends Plugin {
         badgeBg.setStroke(dp(activity, 1), Color.parseColor(desktopModeEnabled ? "#34D399" : "#64748B"));
         desktopModeBtn.setBackground(badgeBg);
         desktopModeBtn.setTextColor(Color.parseColor(desktopModeEnabled ? "#A7F3D0" : "#CBD5E1"));
+    }
+
+    private void updatePausePillStyle(Activity activity) {
+        if (pauseAutopilotBtn == null) return;
+        pauseAutopilotBtn.setText(autopilotPaused ? "▶ Resume Autopilot" : "⏸ Pause Autopilot");
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(autopilotPaused ? "#059669" : "#D97706"));
+        bg.setCornerRadius(dp(activity, 20));
+        bg.setStroke(dp(activity, 1), Color.parseColor(autopilotPaused ? "#6EE7B7" : "#FDE68A"));
+        pauseAutopilotBtn.setBackground(bg);
+        pauseAutopilotBtn.setTextColor(Color.WHITE);
+    }
+
+    private void syncPauseStateToWebView() {
+        if (portalWebView != null) {
+            portalWebView.evaluateJavascript("window.__alAutopilotPaused = " + (autopilotPaused ? "true" : "false") + ";", null);
+        }
     }
 
     private String extractCsrfFromCookies(String cookies) {
@@ -622,26 +643,61 @@ public class FlipkartPortalPlugin extends Plugin {
 
             webContainer.addView(portalWebView);
 
-            // Floating Auto-Fill Progress Pill (visible in autofill mode)
+            // Floating Auto-Fill Progress + Emergency Pause Pill Container (visible in autofill mode)
+            LinearLayout floatingOverlayRow = new LinearLayout(activity);
+            floatingOverlayRow.setOrientation(LinearLayout.HORIZONTAL);
+            floatingOverlayRow.setGravity(Gravity.CENTER_VERTICAL);
+            FrameLayout.LayoutParams overlayRowParams = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            overlayRowParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+            overlayRowParams.topMargin = dp(activity, 10);
+            floatingOverlayRow.setLayoutParams(overlayRowParams);
+
             autoFillPill = new TextView(activity);
-            autoFillPill.setText("Auto-Filling Listing " + listingIndex + " of " + totalListings + "...");
+            autoFillPill.setText("Autopilot " + listingIndex + "/" + totalListings + "...");
             autoFillPill.setTextColor(Color.WHITE);
-            autoFillPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            autoFillPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
             autoFillPill.setTypeface(Typeface.DEFAULT_BOLD);
             GradientDrawable pillBg = new GradientDrawable();
             pillBg.setColor(Color.parseColor("#4F46E5"));
             pillBg.setCornerRadius(dp(activity, 20));
             pillBg.setStroke(dp(activity, 1), Color.parseColor("#A5B4FC"));
             autoFillPill.setBackground(pillBg);
-            autoFillPill.setPadding(dp(activity, 14), dp(activity, 8), dp(activity, 14), dp(activity, 8));
-            FrameLayout.LayoutParams pillParams = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            );
-            pillParams.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            pillParams.topMargin = dp(activity, 10);
-            autoFillPill.setLayoutParams(pillParams);
+            autoFillPill.setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7));
             autoFillPill.setVisibility("autofill".equals(mode) ? View.VISIBLE : View.GONE);
-            webContainer.addView(autoFillPill);
+            floatingOverlayRow.addView(autoFillPill);
+
+            // Floating Emergency Stop / Pause Autopilot Pill
+            autopilotPaused = false;
+            pauseAutopilotBtn = new Button(activity);
+            pauseAutopilotBtn.setAllCaps(false);
+            pauseAutopilotBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            pauseAutopilotBtn.setTypeface(Typeface.DEFAULT_BOLD);
+            pauseAutopilotBtn.setPadding(dp(activity, 12), dp(activity, 5), dp(activity, 12), dp(activity, 5));
+            pauseAutopilotBtn.setMinHeight(dp(activity, 32));
+            LinearLayout.LayoutParams pauseParams = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, dp(activity, 32)
+            );
+            pauseParams.setMargins(dp(activity, 6), 0, 0, 0);
+            pauseAutopilotBtn.setLayoutParams(pauseParams);
+            updatePausePillStyle(activity);
+            pauseAutopilotBtn.setVisibility("autofill".equals(mode) ? View.VISIBLE : View.GONE);
+            pauseAutopilotBtn.setOnClickListener(v -> {
+                autopilotPaused = !autopilotPaused;
+                updatePausePillStyle(activity);
+                syncPauseStateToWebView();
+                if (statusLabel != null) {
+                    statusLabel.setText(autopilotPaused ? "⏸ Autopilot Paused by User" : "▶ Autopilot Resumed...");
+                    statusLabel.setTextColor(Color.parseColor(autopilotPaused ? "#FDE68A" : "#A7F3D0"));
+                }
+                JSObject evt = new JSObject();
+                evt.put("paused", autopilotPaused);
+                notifyListeners("autopilotPauseToggled", evt);
+            });
+            floatingOverlayRow.addView(pauseAutopilotBtn);
+
+            webContainer.addView(floatingOverlayRow);
 
             root.addView(webContainer);
             portalDialog.setContentView(root);
@@ -810,6 +866,191 @@ public class FlipkartPortalPlugin extends Plugin {
                 if (conn != null) conn.disconnect();
             }
         }).start();
+    }
+
+    @PluginMethod
+    public void getAccessibilityStatus(PluginCall call) {
+        boolean connected = FlipkartAutopilotAccessibilityService.isServiceConnected();
+        boolean enabled = connected || FlipkartAutopilotAccessibilityService.isAccessibilityEnabled(getContext());
+        JSObject res = new JSObject();
+        res.put("enabled", enabled);
+        res.put("connected", connected);
+        call.resolve(res);
+    }
+
+    @PluginMethod
+    public void openAccessibilitySettings(PluginCall call) {
+        try {
+            Activity activity = getActivity();
+            Intent intent = new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (activity != null) {
+                activity.startActivity(intent);
+            } else if (getContext() != null) {
+                getContext().startActivity(intent);
+            }
+            JSObject res = new JSObject();
+            res.put("opened", true);
+            call.resolve(res);
+        } catch (Exception e) {
+            JSObject res = new JSObject();
+            res.put("opened", false);
+            res.put("reason", e.getMessage());
+            call.resolve(res);
+        }
+    }
+
+    @PluginMethod
+    public void captureScreenNodes(PluginCall call) {
+        FlipkartAutopilotAccessibilityService svc = FlipkartAutopilotAccessibilityService.getInstance();
+        if (svc != null) {
+            String nodesJson = svc.captureScreenNodesJson();
+            JSObject res = new JSObject();
+            res.put("source", "accessibility");
+            res.put("nodesJson", nodesJson);
+            res.put("currentUrl", lastVisitedUrl);
+            call.resolve(res);
+            return;
+        }
+        // Fallback: capture visible clickable/editable DOM nodes directly from the open embedded WebView
+        mainHandler.post(() -> {
+            if (portalWebView == null) {
+                JSObject res = new JSObject();
+                res.put("source", "none");
+                res.put("nodesJson", "[]");
+                res.put("currentUrl", lastVisitedUrl);
+                call.resolve(res);
+                return;
+            }
+            String snapJs =
+                    "(function(){try{" +
+                    "var list=[];" +
+                    "var els=document.querySelectorAll('button,a,input,textarea,select,[role=\"button\"],[role=\"tab\"],li');" +
+                    "for(var i=0;i<els.length&&list.length<80;i++){" +
+                    "  var el=els[i];var r=el.getBoundingClientRect();" +
+                    "  if(r.width<4||r.height<4||r.bottom<0||r.top>window.innerHeight) continue;" +
+                    "  var txt=(el.innerText||el.value||el.placeholder||el.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim().slice(0,75);" +
+                    "  var ed=(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.tagName==='SELECT');" +
+                    "  if(!txt&&!ed) continue;" +
+                    "  list.push({text:txt,hint:el.placeholder||'',cls:el.tagName,clickable:!ed,editable:ed,bounds:[Math.round(r.left),Math.round(r.top),Math.round(r.right),Math.round(r.bottom)],cx:Math.round((r.left+r.right)/2),cy:Math.round((r.top+r.bottom)/2)});" +
+                    "}" +
+                    "return JSON.stringify(list);" +
+                    "}catch(e){return '[]';}})();";
+            portalWebView.evaluateJavascript(snapJs, val -> {
+                String cleaned = "[]";
+                if (val != null && val.length() >= 2 && val.startsWith("\"") && val.endsWith("\"")) {
+                    cleaned = val.substring(1, val.length() - 1)
+                            .replace("\\\"", "\"")
+                            .replace("\\\\", "\\");
+                }
+                JSObject res = new JSObject();
+                res.put("source", "webview_dom");
+                res.put("nodesJson", cleaned);
+                res.put("currentUrl", lastVisitedUrl);
+                call.resolve(res);
+            });
+        });
+    }
+
+    @PluginMethod
+    public void dispatchAutopilotAction(PluginCall call) {
+        final String action = call.getString("action", "TAP");
+        final String targetText = call.getString("targetText", "");
+        final String inputValue = call.getString("inputValue", "");
+        final float cx = call.getFloat("cx", 0f);
+        final float cy = call.getFloat("cy", 0f);
+        final boolean pressEnter = call.getBoolean("pressEnter", false);
+
+        FlipkartAutopilotAccessibilityService svc = FlipkartAutopilotAccessibilityService.getInstance();
+        if (svc != null) {
+            boolean ok = false;
+            if ("TAP".equalsIgnoreCase(action)) {
+                ok = svc.performTapAt(cx, cy);
+            } else if ("TYPE".equalsIgnoreCase(action)) {
+                ok = svc.performTypeText(targetText, cx, cy, inputValue, pressEnter);
+            } else if ("SCROLL".equalsIgnoreCase(action)) {
+                ok = svc.performScrollGesture("up".equalsIgnoreCase(inputValue) ? "up" : "down");
+            }
+            JSObject res = new JSObject();
+            res.put("ok", ok);
+            res.put("executor", "accessibility_gesture");
+            call.resolve(res);
+            return;
+        }
+
+        // Embedded WebView fallback when Accessibility Service is not yet toggled ON
+        mainHandler.post(() -> {
+            if (portalWebView == null) {
+                JSObject res = new JSObject();
+                res.put("ok", false);
+                res.put("executor", "none");
+                call.resolve(res);
+                return;
+            }
+            String safeVal = Base64.encodeToString(inputValue.getBytes(StandardCharsets.UTF_8), Base64.NO_WRAP);
+            String js;
+            if ("SCROLL".equalsIgnoreCase(action)) {
+                js = "window.scrollBy(0, " + ("up".equalsIgnoreCase(inputValue) ? "-420" : "420") + ");";
+            } else if ("TYPE".equalsIgnoreCase(action)) {
+                js = "(function(){try{var el=document.elementFromPoint(" + cx + "," + cy + ");" +
+                        "if(el){el.focus();var v=atob('" + safeVal + "');" +
+                        "var p=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;" +
+                        "var d=Object.getOwnPropertyDescriptor(p,'value');if(d&&d.set){d.set.call(el,v);}else{el.value=v;}" +
+                        "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));" +
+                        (pressEnter ? "el.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,which:13,bubbles:true}));" : "") +
+                        "}}catch(e){}})();";
+            } else {
+                js = "(function(){try{var el=document.elementFromPoint(" + cx + "," + cy + ");if(el){(el.closest('button,a,[role=\"button\"]')||el).click();}}catch(e){}})();";
+            }
+            portalWebView.evaluateJavascript(js, null);
+            JSObject res = new JSObject();
+            res.put("ok", true);
+            res.put("executor", "webview_dom");
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void setAutopilotPaused(PluginCall call) {
+        final boolean paused = call.getBoolean("paused", false);
+        mainHandler.post(() -> {
+            autopilotPaused = paused;
+            Activity activity = getActivity();
+            if (activity != null) updatePausePillStyle(activity);
+            syncPauseStateToWebView();
+            JSObject res = new JSObject();
+            res.put("paused", autopilotPaused);
+            call.resolve(res);
+        });
+    }
+
+    @PluginMethod
+    public void injectScriptIntoOpenWebView(PluginCall call) {
+        final String script = call.getString("script", "");
+        final String nextUrl = call.getString("navigateUrl", "");
+        final String stepBanner = call.getString("stepBanner", "");
+        mainHandler.post(() -> {
+            if (portalWebView == null || portalDialog == null || !portalDialog.isShowing()) {
+                JSObject res = new JSObject();
+                res.put("injected", false);
+                call.resolve(res);
+                return;
+            }
+            pendingAutoFillScript = script != null ? script : "";
+            if (stepBanner != null && !stepBanner.isEmpty() && autoFillPill != null) {
+                autoFillPill.setVisibility(View.VISIBLE);
+                autoFillPill.setText(stepBanner);
+            }
+            if (nextUrl != null && !nextUrl.isEmpty()) {
+                portalWebView.loadUrl(nextUrl);
+            } else if (!pendingAutoFillScript.isEmpty()) {
+                portalWebView.evaluateJavascript("window.__alFiveTabEngineRunning = false;", null);
+                portalWebView.evaluateJavascript(pendingAutoFillScript, null);
+            }
+            JSObject res = new JSObject();
+            res.put("injected", true);
+            call.resolve(res);
+        });
     }
 
     @PluginMethod

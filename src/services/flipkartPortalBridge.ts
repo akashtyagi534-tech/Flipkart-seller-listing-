@@ -14,6 +14,29 @@ export interface PortalSessionCapture {
   capturedAt?: number;
 }
 
+export type BulkListingMode = 'bulk_sheet' | 'variant_matrix' | 'auto_queue';
+
+export interface VariantRowSpec {
+  sku: string;
+  variationLabel: string;
+  packInfo: string;
+  mrp: string;
+  sellingPrice: string;
+  stock: string;
+  procurementSla: string;
+}
+
+export interface AccessibilityStatusResult {
+  enabled: boolean;
+  connected: boolean;
+}
+
+export interface ScreenNodesCaptureResult {
+  source: 'accessibility' | 'webview_dom' | 'none';
+  nodesJson: string;
+  currentUrl?: string;
+}
+
 export interface PortalAutoFillPayload {
   sku: string;
   title: string;
@@ -38,6 +61,13 @@ export interface PortalAutoFillPayload {
   keywords: string;
   images: string[]; // All 4 1200x1200 AI studio images (Front Hero, 45° Editorial, Infographic, Lifestyle)
   autoSendToQc?: boolean; // true = 1-click Send to QC, false = stop on validated all-green draft
+  bulkMode?: BulkListingMode; // Mode A: bulk_sheet | Mode B: variant_matrix | Mode C: auto_queue
+  bulkFileBase64?: string; // Base64 .xlsx workbook for Mode A ("Add Listings in Bulk")
+  bulkFileName?: string;
+  bulkFileMime?: string;
+  variants?: VariantRowSpec[]; // All N variant rows for Mode B ("List as N Variants in 1 Parent Listing")
+  batchIndex?: number;
+  batchTotal?: number;
 }
 
 export interface DirectPortalUploadResult {
@@ -156,8 +186,25 @@ interface NativeFlipkartPortalPlugin {
     listingJson: string;
   }) => Promise<DirectPortalUploadResult>;
   clearSession: () => Promise<{ cleared: boolean }>;
+  getAccessibilityStatus?: () => Promise<AccessibilityStatusResult>;
+  openAccessibilitySettings?: () => Promise<{ opened: boolean; reason?: string }>;
+  captureScreenNodes?: () => Promise<ScreenNodesCaptureResult>;
+  dispatchAutopilotAction?: (opts: {
+    action: 'TAP' | 'TYPE' | 'SCROLL';
+    targetText?: string;
+    inputValue?: string;
+    cx?: number;
+    cy?: number;
+    pressEnter?: boolean;
+  }) => Promise<{ ok: boolean; executor: string }>;
+  setAutopilotPaused?: (opts: { paused: boolean }) => Promise<{ paused: boolean }>;
+  injectScriptIntoOpenWebView?: (opts: {
+    script: string;
+    navigateUrl?: string;
+    stepBanner?: string;
+  }) => Promise<{ injected: boolean }>;
   addListener?: (
-    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep',
+    eventName: 'sessionCaptured' | 'autoFillProgress' | 'autoFillStep' | 'autopilotPauseToggled',
     listenerFunc: (data: Record<string, unknown>) => void
   ) => Promise<{ remove: () => void }> | { remove: () => void };
 }
@@ -278,6 +325,85 @@ export async function clearNativePortalSession(): Promise<void> {
   }
 }
 
+export async function getNativeAccessibilityStatus(): Promise<AccessibilityStatusResult> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.getAccessibilityStatus) return { enabled: false, connected: false };
+    return await plugin.getAccessibilityStatus();
+  } catch {
+    return { enabled: false, connected: false };
+  }
+}
+
+export async function openNativeAccessibilitySettings(): Promise<boolean> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.openAccessibilitySettings) return false;
+    const res = await plugin.openAccessibilitySettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
+export async function captureNativeScreenNodes(): Promise<ScreenNodesCaptureResult> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.captureScreenNodes) return { source: 'none', nodesJson: '[]' };
+    return await plugin.captureScreenNodes();
+  } catch {
+    return { source: 'none', nodesJson: '[]' };
+  }
+}
+
+export async function dispatchNativeAutopilotAction(opts: {
+  action: 'TAP' | 'TYPE' | 'SCROLL';
+  targetText?: string;
+  inputValue?: string;
+  cx?: number;
+  cy?: number;
+  pressEnter?: boolean;
+}): Promise<{ ok: boolean; executor: string }> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.dispatchAutopilotAction) return { ok: false, executor: 'none' };
+    return await plugin.dispatchAutopilotAction(opts);
+  } catch {
+    return { ok: false, executor: 'none' };
+  }
+}
+
+export async function setNativeAutopilotPaused(paused: boolean): Promise<boolean> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.setAutopilotPaused) return false;
+    const res = await plugin.setAutopilotPaused({ paused });
+    return Boolean(res?.paused);
+  } catch {
+    return false;
+  }
+}
+
+export async function injectScriptIntoOpenNativeWebView(opts: {
+  payload: PortalAutoFillPayload;
+  navigateUrl?: string;
+  stepBanner?: string;
+}): Promise<boolean> {
+  try {
+    const plugin = getCapacitorWindow().Capacitor?.Plugins?.FlipkartPortal;
+    if (!plugin?.injectScriptIntoOpenWebView) return false;
+    const script = buildFullDataTransferAutoInjectorScript(opts.payload);
+    const res = await plugin.injectScriptIntoOpenWebView({
+      script,
+      navigateUrl: opts.navigateUrl,
+      stepBanner: opts.stepBanner,
+    });
+    return Boolean(res?.injected);
+  } catch {
+    return false;
+  }
+}
+
 export function subscribeNativePortalEvents(handlers: {
   onSessionCaptured?: (data: PortalSessionCapture) => void;
   onAutoFillProgress?: (data: {
@@ -289,6 +415,7 @@ export function subscribeNativePortalEvents(handlers: {
     sentToQc?: boolean;
   }) => void;
   onAutoFillStep?: (data: { stepText: string }) => void;
+  onAutopilotPauseToggled?: (data: { paused: boolean }) => void;
 }): () => void {
   const cleanups: Array<() => void> = [];
   try {
@@ -318,6 +445,12 @@ export function subscribeNativePortalEvents(handlers: {
       if (handlers.onAutoFillStep) {
         const res = plugin.addListener('autoFillStep', (d) =>
           handlers.onAutoFillStep?.(d as unknown as { stepText: string })
+        );
+        Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
+      }
+      if (handlers.onAutopilotPauseToggled) {
+        const res = plugin.addListener('autopilotPauseToggled', (d) =>
+          handlers.onAutopilotPauseToggled?.(d as unknown as { paused: boolean })
         );
         Promise.resolve(res).then((h) => h?.remove && cleanups.push(h.remove));
       }
@@ -447,6 +580,15 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     keywordPills,
     images: (payload.images || []).slice(0, 4),
     autoSendToQc: payload.autoSendToQc !== false,
+    bulkMode: payload.bulkMode || 'auto_queue',
+    bulkFileBase64: payload.bulkFileBase64 || '',
+    bulkFileName: payload.bulkFileName || 'Flipkart_Bulk_Listings.xlsx',
+    bulkFileMime:
+      payload.bulkFileMime ||
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    variants: Array.isArray(payload.variants) ? payload.variants : [],
+    batchIndex: payload.batchIndex || 1,
+    batchTotal: payload.batchTotal || 1,
   };
 
   return `(function(){
@@ -455,6 +597,11 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
 
   const d = ${JSON.stringify(safePayload)};
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const waitIfPaused = async () => {
+    while (window.__alAutopilotPaused) {
+      await sleep(450);
+    }
+  };
 
   const logStep = (msg) => {
     try {
@@ -797,10 +944,54 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     const pillsWritten = await writeKeywordPills(d.keywordPills);
     if (pillsWritten > 0) filledFields++;
 
-    // STEP 5: Variant Matrix Tab-Switch Save & Read-Back Auto-Repair
-    logStep('Step 5/6: Variant Matrix Tab-Switch Save & Read-Back Repair...');
+    // STEP 5: Variant Matrix Multi-Row Mode B (Clicks "Add Variant" N-1 times & populates every variant row!) + Tab-Switch Save & Read-Back Auto-Repair
+    logStep('Step 5/6: Variant Matrix ' + (d.bulkMode === 'variant_matrix' && d.variants.length > 1 ? ('(' + d.variants.length + ' Variants) ') : '') + 'Save & Read-Back Repair...');
+    await waitIfPaused();
     await switchTabAndConfirmSave(['Variant Matrix', 'Variant', 'Variants'], 'Variant Matrix');
     await sleep(450);
+
+    if (d.bulkMode === 'variant_matrix' && Array.isArray(d.variants) && d.variants.length > 1) {
+      const targetVariants = d.variants;
+      for (let vIdx = 1; vIdx < targetVariants.length; vIdx++) {
+        await waitIfPaused();
+        const addVarBtn = findVisibleByRegex(/add\\s+variant|add\\s+another\\s+variant|\\+\\s*variant/i, 'button, a, span, div[role="button"]');
+        if (addVarBtn) {
+          logStep('Mode B Variant Matrix: Clicking "Add Variant" (' + (vIdx + 1) + '/' + targetVariants.length + ')...');
+          clickClickable(addVarBtn);
+          await sleep(650);
+        } else {
+          break;
+        }
+      }
+
+      // Populate every variant row's SKU, Pack/Size, MRP, Selling Price, Stock, SLA
+      const rows = Array.from(document.querySelectorAll('tr, [class*="variant-row" i], [class*="matrix-row" i]')).filter(
+        (r) => r.querySelectorAll('input:not([type="hidden"])').length >= 2
+      );
+      for (let rIdx = 0; rIdx < Math.min(rows.length, targetVariants.length); rIdx++) {
+        await waitIfPaused();
+        const vSpec = targetVariants[rIdx];
+        const rowEl = rows[rIdx];
+        const fillRowInput = (selList, val) => {
+          for (const sel of selList) {
+            const inp = rowEl.querySelector(sel);
+            if (inp && isVisible(inp)) {
+              if (setNativeValue(inp, val, true)) return true;
+            }
+          }
+          return false;
+        };
+        if (fillRowInput(['input[name*="sku" i]', 'input[placeholder*="SKU" i]'], vSpec.sku)) filledFields++;
+        if (fillRowInput(['input[name*="pack" i]', 'input[name*="size" i]', 'input[placeholder*="Pack" i]'], vSpec.packInfo || vSpec.variationLabel)) filledFields++;
+        if (fillRowInput(['input[name*="mrp" i]', 'input[placeholder*="MRP" i]'], vSpec.mrp)) filledFields++;
+        if (fillRowInput(['input[name*="selling" i]', 'input[name*="price" i]'], vSpec.sellingPrice)) filledFields++;
+        if (fillRowInput(['input[name*="stock" i]', 'input[name*="inventory" i]'], vSpec.stock)) filledFields++;
+        if (fillRowInput(['input[name*="sla" i]'], vSpec.procurementSla)) filledFields++;
+        await sleep(220);
+      }
+      logStep('Mode B Variant Matrix: Filled ' + Math.min(rows.length || targetVariants.length, targetVariants.length) + ' Variant Rows ✅');
+    }
+
     await switchTabAndConfirmSave(['Price, Stock & Shipping', 'Price, Stock', 'Pricing'], 'Price, Stock & Shipping');
     await sleep(450);
 
@@ -817,6 +1008,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     ];
 
     for (let pass = 1; pass <= 2; pass++) {
+      await waitIfPaused();
       let droppedInPass = 0;
       for (const cell of matrixAudit) {
         const current = readByLabels(cell.labels, cell.sels);
@@ -837,6 +1029,7 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     const tabSummary = readTabBarSummary();
 
     // STEP 6: Safe Draft vs. Auto-Send to QC Switch
+    await waitIfPaused();
     let sentToQc = false;
     if (d.autoSendToQc) {
       logStep('Step 6/6: Auto-Send to QC ON — Clicking Send to QC...');
@@ -872,23 +1065,69 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
     return hasUploadOrTabs || hasSkuOrMrp;
   };
 
-  // AUTO-NAVIGATOR FROM "MY LISTINGS" DASHBOARD INTO ACTUAL 5-TAB LISTING FORM:
-  // Clicks: "Add New Listing" -> "Add a Single Listing" -> Search/Select Vertical -> "Select Brand" -> Type Brand -> "Check Brand" -> "Create New Listing"
+  // Mode A: Attach Multi-Row Bulk Workbook (.xlsx) directly into Flipkart's "Add Listings in Bulk" file input
+  const tryUploadBulkWorkbookFile = async () => {
+    if (d.bulkMode !== 'bulk_sheet' || !d.bulkFileBase64 || typeof DataTransfer === 'undefined') return false;
+    const bulkInput =
+      document.querySelector('input[type="file"][accept*="xls" i]') ||
+      document.querySelector('input[type="file"][accept*="csv" i]') ||
+      document.querySelector('input[type="file"][accept*="sheet" i]') ||
+      Array.from(document.querySelectorAll('input[type="file"]')).find((fi) => fi.id !== 'upload-image');
+    if (!bulkInput) return false;
+    try {
+      logStep('Mode A Bulk Upload: Attaching ' + d.bulkFileName + ' (' + d.batchTotal + ' rows)...');
+      const bin = atob(d.bulkFileBase64);
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      const file = new File([arr], d.bulkFileName, { type: d.bulkFileMime });
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      bulkInput.files = dt.files;
+      bulkInput.dispatchEvent(new Event('change', { bubbles: true }));
+      bulkInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await sleep(1100);
+      const submitBtn = findVisibleByRegex(/upload\\s+file|upload\\s+catalog|submit\\s+bulk|upload/i, 'button, [role="button"]');
+      if (submitBtn) clickClickable(submitBtn);
+      logStep('Mode A Bulk Upload Attached ✅ (' + d.batchTotal + ' rows in 1 file)');
+      if (window.FlipkartPortalBridge && window.FlipkartPortalBridge.onAutoFillProgress) {
+        window.FlipkartPortalBridge.onAutoFillProgress(d.batchTotal * 12, d.images.length, d.sku || '', 'Bulk File (' + d.batchTotal + ' rows)', 0, Boolean(submitBtn));
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  // AUTO-NAVIGATOR FROM "MY LISTINGS" DASHBOARD INTO BULK UPLOAD (MODE A) OR 5-TAB FORM (MODE B / MODE C):
   const autoNavigateToFiveTabForm = async () => {
     const doneSteps = {
       clickedAddNew: false,
-      clickedSingle: false,
+      clickedModeChoice: false,
       searchedVertical: false,
       selectedVertical: false,
       clickedSelectBrand: false,
       checkedBrand: false,
       clickedCreateNew: false,
+      uploadedBulkFile: false,
     };
 
     const startTime = Date.now();
-    while (Date.now() - startTime < 65000) {
-      if (hasListingFormMounted()) {
-        logStep('5-Tab Listing Form Mounted! Starting Auto-Fill...');
+    while (Date.now() - startTime < 75000) {
+      await waitIfPaused();
+
+      // Mode A: If bulk upload file input is already mounted, attach the multi-row .xlsx immediately!
+      if (d.bulkMode === 'bulk_sheet' && !doneSteps.uploadedBulkFile) {
+        const uploaded = await tryUploadBulkWorkbookFile();
+        if (uploaded) {
+          doneSteps.uploadedBulkFile = true;
+          window.__alFiveTabEngineRunning = false;
+          return;
+        }
+      }
+
+      // Mode B / Mode C: 5-Tab Form Mounted
+      if (d.bulkMode !== 'bulk_sheet' && hasListingFormMounted()) {
+        logStep('5-Tab Form Mounted (' + d.batchIndex + '/' + d.batchTotal + ')! Starting Auto-Fill...');
         await sleep(500);
         await runFiveTabAutomation();
         return;
@@ -990,15 +1229,27 @@ export function buildFullDataTransferAutoInjectorScript(payload: PortalAutoFillP
         }
       }
 
-      // 5. "Add a Single Listing" option (appears right after clicking "Add New Listing")
-      if (!doneSteps.clickedSingle) {
-        const singleBtn = findVisibleByRegex(/add\\s+a?\\s*single\\s+listing/i, 'button, a, span, div, li');
-        if (singleBtn) {
-          logStep('Nav 2/5: Clicking "Add a Single Listing"...');
-          if (clickClickable(singleBtn)) {
-            doneSteps.clickedSingle = true;
-            await sleep(1200);
-            continue;
+      // 5. Mode A -> "Add Listings in Bulk" OR Mode B/C -> "Add a Single Listing"
+      if (!doneSteps.clickedModeChoice) {
+        if (d.bulkMode === 'bulk_sheet') {
+          const bulkBtn = findVisibleByRegex(/add\\s+listings?\\s+in\\s+bulk/i, 'button, a, span, div, li');
+          if (bulkBtn) {
+            logStep('Nav 2/5 (Mode A Bulk): Clicking "Add Listings in Bulk"...');
+            if (clickClickable(bulkBtn)) {
+              doneSteps.clickedModeChoice = true;
+              await sleep(1200);
+              continue;
+            }
+          }
+        } else {
+          const singleBtn = findVisibleByRegex(/add\\s+a?\\s*single\\s+listing/i, 'button, a, span, div, li');
+          if (singleBtn) {
+            logStep('Nav 2/5: Clicking "Add a Single Listing"...');
+            if (clickClickable(singleBtn)) {
+              doneSteps.clickedModeChoice = true;
+              await sleep(1200);
+              continue;
+            }
           }
         }
       }

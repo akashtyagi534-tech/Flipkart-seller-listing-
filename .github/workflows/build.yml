@@ -73,13 +73,52 @@ jobs:
           # Enforce 64-bit ABI packaging (arm64-v8a & x86_64) in app/build.gradle
           APP_GRADLE="android/app/build.gradle"
           if [ -f "$APP_GRADLE" ] && ! grep -q "abiFilters" "$APP_GRADLE"; then
-            sed -i 's|versionName "1.0"|versionName "5.5"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
+            sed -i 's|versionName "1.0"|versionName "6.0"\n        ndk {\n            abiFilters "arm64-v8a", "x86_64"\n        }|' "$APP_GRADLE"
           fi
 
-          # Copy native FlipkartPortalPlugin (Desktop Chrome 131 UA + 1280px Viewport + MutationObserver 4-Image DataTransfer Auto-Injector)
+          # Copy native FlipkartPortalPlugin + FlipkartAutopilotAccessibilityService + XML config
           PKG_DIR="android/app/src/main/java/com/autolister/pro/ai"
-          mkdir -p "$PKG_DIR"
+          RES_XML_DIR="android/app/src/main/res/xml"
+          mkdir -p "$PKG_DIR" "$RES_XML_DIR"
           cp android-native/FlipkartPortalPlugin.java "$PKG_DIR/FlipkartPortalPlugin.java"
+          cp android-native/FlipkartAutopilotAccessibilityService.java "$PKG_DIR/FlipkartAutopilotAccessibilityService.java"
+          cp android-native/autopilot_accessibility_config.xml "$RES_XML_DIR/autopilot_accessibility_config.xml"
+
+          # Add accessibility service description string to strings.xml cleanly
+          STRINGS_XML="android/app/src/main/res/values/strings.xml"
+          if [ -f "$STRINGS_XML" ] && ! grep -q "autopilot_accessibility_desc" "$STRINGS_XML"; then
+            python3 -c '
+          p = "android/app/src/main/res/values/strings.xml"
+          s = open(p, "r", encoding="utf-8").read()
+          tag = "    <string name=\"autopilot_accessibility_desc\">Reads Flipkart Seller Hub controls and dispatches real human finger gestures to auto-fill and submit bulk listings when Autopilot is active.</string>\n</resources>"
+          s = s.replace("</resources>", tag, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          '
+          fi
+
+          # Register FlipkartAutopilotAccessibilityService in AndroidManifest.xml cleanly
+          if [ -f "$MANIFEST" ] && ! grep -q "FlipkartAutopilotAccessibilityService" "$MANIFEST"; then
+            python3 -c '
+          p = "android/app/src/main/AndroidManifest.xml"
+          s = open(p, "r", encoding="utf-8").read()
+          svc = """
+              <service
+                  android:name=".FlipkartAutopilotAccessibilityService"
+                  android:label="Auto-Lister Pro AI Autopilot"
+                  android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+                  android:exported="false">
+                  <intent-filter>
+                      <action android:name="android.accessibilityservice.AccessibilityService" />
+                  </intent-filter>
+                  <meta-data
+                      android:name="android.accessibilityservice"
+                      android:resource="@xml/autopilot_accessibility_config" />
+              </service>
+          </application>"""
+          s = s.replace("</application>", svc, 1)
+          open(p, "w", encoding="utf-8").write(s)
+          '
+          fi
 
           MAIN_ACT="$PKG_DIR/MainActivity.java"
           cat << 'EOF' > "$MAIN_ACT"
@@ -216,14 +255,18 @@ jobs:
       - name: Publish GitHub Release with APK (for In-App OTA Auto-Update)
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v5.5.${{ github.run_number }}
-          name: Auto-Lister Pro Max v5.5 (Build #${{ github.run_number }})
+          tag_name: v6.0.${{ github.run_number }}
+          name: Auto-Lister Pro Max v6.0 (Build #${{ github.run_number }})
           body: |
             Automated 64-bit CI/CD build for **Auto-Lister Pro Max** (`com.autolister.pro.ai`).
 
-            - **Auto-Navigator from My Listings → 5-Tab Form**: Automatically clicks **Add New Listing** → **Add a Single Listing** → searches & selects matching **Vertical/Category** → **Select Brand** → types brand & clicks **Check Brand** → **Create New Listing** → launches the 5-tab auto-filler.
-            - **Zero Blank Photo Slots (Multi-Model 429 Rotation + Offline 1200×1200 Multi-Style Studio Compositor)**: Automatically falls back to 4 distinct 1200×1200 commercial styles (Pure White Hero, 12° Golden Pedestal Editorial, Benefits Infographic, Sunlit Vanity Lifestyle) whenever Gemini API hits 429 rate-limits.
-            - **Real Flipkart 5-Tab Form Automation Engine + Desktop Chrome 131 WebView**: Sticky **← Back & Save** bar, **Desktop Mode: ON** toggle, sequential 1-by-1 `#upload-image` uploads, Enter-dispatched brand-scrubbed keyword pills, Variant Matrix read-back auto-repair, and **Auto-Send to QC** toggle.
+            - **Self-Driving Android Accessibility Autopilot (`FlipkartAutopilotAccessibilityService`)**: Reads live screen node hierarchies, executes real human finger tap gestures (`dispatchGesture`), populates inputs with clipboard paste fallback, and provides a 1-tap **Enable Screen-Reader Autopilot** banner + Floating **⏸ Pause Autopilot** pill.
+            - **Gemini 2.5 Flash AI Screen-Reading Decision Loop**: Instant 0ms fast-rule matching for Flipkart Seller Hub controls + automatic Gemini 2.5 Flash JSON vision/DOM brain fallback for unfamiliar popups, verticals, and dialogs.
+            - **True 5-in-1 Smart Bulk Listing Engine**:
+              - **Mode A**: 1-File Multi-Row Flipkart Bulk Catalog Workbook (`.xlsx`) auto-uploaded via **Add Listings in Bulk**.
+              - **Mode B**: **5-in-1 Variant Matrix** — taps **Add Variant** `N-1` times and fills all rows in 1 parent listing.
+              - **Mode C**: **Continuous Auto-Queue** (`1/N → N/N`) looping automatically through the entire batch.
+            - **4-Style `1200×1200` Studio Gallery with 429 Offline Compositor Fallback**: Pure White `#FFFFFF` Hero, 45° Editorial, Benefits Infographic, and Lifestyle Scene with zero blank slots.
             - **Android 64-Bit APK (Direct Install — No Unzip Needed)**: Download `Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk` below.
             - **Commit**: `${{ github.sha }}`
           files: |
@@ -240,5 +283,5 @@ jobs:
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Tap below on your phone to download and install the direct \`.apk\` file without extracting any \`.zip\`:" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v5.5.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **[Download Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk (Direct Install)](https://github.com/${{ github.repository }}/releases/download/v6.0.${{ github.run_number }}/Auto-Lister-Pro-AI-build-${{ github.run_number }}.apk)**" >> "$GITHUB_STEP_SUMMARY"
           echo "- **[Open GitHub Releases Page](https://github.com/${{ github.repository }}/releases/latest)**" >> "$GITHUB_STEP_SUMMARY"

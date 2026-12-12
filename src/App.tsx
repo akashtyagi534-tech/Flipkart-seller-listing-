@@ -16,8 +16,10 @@ import {
   BatteryCharging, Flame, Hash, Eraser
 } from 'lucide-react';
 import {
+  BulkListingMode,
   PortalAutoFillPayload,
   PortalSessionCapture,
+  VariantRowSpec,
   isNativeAndroidCapacitor,
   openNativeEmbeddedPortalWebView,
   verifyNativePortalSession,
@@ -30,7 +32,23 @@ import {
   scrubBrandAndMarketplaceText,
   parsePackageDimensionsNumeric,
   parsePackageWeightKg,
+  getNativeAccessibilityStatus,
+  openNativeAccessibilitySettings,
+  captureNativeScreenNodes,
+  dispatchNativeAutopilotAction,
+  setNativeAutopilotPaused,
+  injectScriptIntoOpenNativeWebView,
 } from './services/flipkartPortalBridge';
+import {
+  AutopilotGoal,
+  ScreenNodeSnapshot,
+  decideNextAutopilotAction,
+} from './services/autopilotScreenBrain';
+import {
+  FlipkartBulkRowInput,
+  generateFlipkartBulkXlsxBlob,
+  downloadFlipkartBulkXlsx,
+} from './services/flipkartBulkWorkbook';
 import {
   GEMINI_STUDIO_STYLES,
   generateGeminiStudioStyleImage,
@@ -43,8 +61,8 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: 'accepted' | 'dismissed'; platform: string }>;
 }
 
-const APP_VERSION = '5.5';
-const APP_BUILD_ID = '2026.12.11.55';
+const APP_VERSION = '6.0';
+const APP_BUILD_ID = '2026.12.11.60';
 
 type QcStatus = 'in_preview' | 'passed' | 'failed';
 type RejectionCategory = 'image_badge' | 'duplicate' | 'restricted_keywords' | 'attribute_hsn';
@@ -1062,6 +1080,23 @@ export default function App() {
   });
   const autoReturnTimerRef = useRef<number | null>(null);
 
+  // Self-Driving AI Screen-Reader Accessibility Autopilot & True 5-in-1 Bulk Listing Engine
+  const [accessibilityEnabled, setAccessibilityEnabled] = useState<boolean>(false);
+  const [checkingAccessibility, setCheckingAccessibility] = useState<boolean>(false);
+  const [bulkListingMode, setBulkListingMode] = useState<BulkListingMode>(
+    () => (localStorage.getItem('al_bulk_listing_mode') as BulkListingMode) || 'bulk_sheet'
+  );
+  const [screenAutopilotActive, setScreenAutopilotActive] = useState<boolean>(false);
+  const [screenAutopilotPaused, setScreenAutopilotPaused] = useState<boolean>(false);
+  const [screenAutopilotGoal, setScreenAutopilotGoal] = useState<AutopilotGoal>('OPEN_ADD_LISTING');
+  const [screenAutopilotStepText, setScreenAutopilotStepText] = useState<string>('');
+  const [bulkWorkbookExporting, setBulkWorkbookExporting] = useState<boolean>(false);
+  const screenAutopilotPausedRef = useRef<boolean>(false);
+  const screenAutopilotActiveRef = useRef<boolean>(false);
+  const autoQueueItemsRef = useRef<GeneratedListing[]>([]);
+  const autoQueueIndexRef = useRef<number>(0);
+  const autopilotGoalRef = useRef<AutopilotGoal>('OPEN_ADD_LISTING');
+
   // Mode B: Railway Cloud Auto-Browser Bot
   const [railwayBotUrl, setRailwayBotUrl] = useState(
     () => localStorage.getItem('al_bot_url') || ''
@@ -1142,6 +1177,91 @@ export default function App() {
   useEffect(() => {
     localStorage.setItem('al_auto_send_qc', autoSendToQc ? 'true' : 'false');
   }, [autoSendToQc]);
+
+  useEffect(() => {
+    localStorage.setItem('al_bulk_listing_mode', bulkListingMode);
+  }, [bulkListingMode]);
+
+  useEffect(() => {
+    screenAutopilotPausedRef.current = screenAutopilotPaused;
+  }, [screenAutopilotPaused]);
+
+  useEffect(() => {
+    screenAutopilotActiveRef.current = screenAutopilotActive;
+  }, [screenAutopilotActive]);
+
+  useEffect(() => {
+    autopilotGoalRef.current = screenAutopilotGoal;
+  }, [screenAutopilotGoal]);
+
+  // Poll Android Accessibility Service status on load & whenever user returns from Android Accessibility Settings
+  const refreshAccessibilityStatus = async (silent = true) => {
+    setCheckingAccessibility(true);
+    const status = await getNativeAccessibilityStatus();
+    setAccessibilityEnabled(Boolean(status.enabled || status.connected));
+    setCheckingAccessibility(false);
+    if (!silent) {
+      showToast(
+        status.enabled || status.connected
+          ? '✅ AI Screen-Reader Autopilot is ON — Real touch gestures & screen vision ready!'
+          : '⚠️ Turn ON "Auto-Lister Pro AI" inside Android Accessibility Settings to enable real touch gestures.',
+        status.enabled || status.connected ? 'success' : 'info'
+      );
+    }
+  };
+
+  useEffect(() => {
+    refreshAccessibilityStatus(true);
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refreshAccessibilityStatus(true);
+      }
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+    };
+  }, []);
+
+  const handleEnableAccessibilityAutopilot = async () => {
+    if (isNativeAndroidCapacitor()) {
+      const opened = await openNativeAccessibilitySettings();
+      if (opened) {
+        showToast(
+          'Opening Android Accessibility Settings — Find "Auto-Lister Pro AI" and toggle it ON, then press Back.',
+          'info'
+        );
+        return;
+      }
+    }
+    showToast(
+      'Install the Android APK (v6.0) on your phone, then tap this button to enable AI Screen-Reader Autopilot in Android Settings.',
+      'info'
+    );
+  };
+
+  const handleToggleScreenAutopilotPause = async () => {
+    const nextPaused = !screenAutopilotPaused;
+    setScreenAutopilotPaused(nextPaused);
+    screenAutopilotPausedRef.current = nextPaused;
+    await setNativeAutopilotPaused(nextPaused);
+    setScreenAutopilotStepText(nextPaused ? '⏸ Autopilot Paused by User' : '▶ Autopilot Resumed...');
+    showToast(nextPaused ? '⏸ Autopilot Paused — you have full manual control.' : '▶ Autopilot Resumed!', 'info');
+  };
+
+  const handleStopScreenAutopilot = async () => {
+    setScreenAutopilotActive(false);
+    setScreenAutopilotPaused(false);
+    screenAutopilotActiveRef.current = false;
+    screenAutopilotPausedRef.current = false;
+    autoQueueItemsRef.current = [];
+    autoQueueIndexRef.current = 0;
+    await setNativeAutopilotPaused(true);
+    setScreenAutopilotStepText('⏹ Autopilot Stopped');
+    showToast('⏹ AI Screen-Reader Autopilot stopped.', 'info');
+  };
 
   // Platform Aspect Ratio Auto-Switch: 3:4 Portrait (900x1200) for Myntra, 1:1 Square (1000x1000) for Flipkart/Meesho/Shopify
   useEffect(() => {
@@ -4644,7 +4764,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     }
   };
 
-  // Subscribe to native Android Capacitor Embedded WebView events + Hardware Back Button (Zero Navigation Trap)
+  // Subscribe to native Android Capacitor Embedded WebView events + Accessibility Autopilot + Auto-Queue Loop
   useEffect(() => {
     const unsubPortal = subscribeNativePortalEvents({
       onSessionCaptured: (data) => {
@@ -4654,7 +4774,12 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         if (evt.stepText) {
           setPortalAutoFillProgressText(evt.stepText);
           setPortalWebViewStatus(evt.stepText);
+          setScreenAutopilotStepText(evt.stepText);
         }
+      },
+      onAutopilotPauseToggled: (evt) => {
+        setScreenAutopilotPaused(Boolean(evt.paused));
+        screenAutopilotPausedRef.current = Boolean(evt.paused);
       },
       onAutoFillProgress: (evt) => {
         const prefix = evt.sentToQc ? 'Sent to Flipkart QC ✅' : 'Validated Draft Ready ✅';
@@ -4663,7 +4788,51 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         const msg = `${prefix} (${evt.filledFields} fields, ${evt.attachedImages} imgs${repairNote}${tabNote})`;
         setPortalAutoFillProgressText(msg);
         setPortalWebViewStatus(msg);
+        setScreenAutopilotStepText(msg);
         showToast(`⚡ ${msg}`, 'success');
+
+        // Mode C Continuous Auto-Queue: automatically advance to next listing (1/N -> 2/N -> ... -> N/N)
+        if (
+          screenAutopilotActiveRef.current &&
+          !screenAutopilotPausedRef.current &&
+          bulkListingMode === 'auto_queue' &&
+          autoQueueItemsRef.current.length > 1
+        ) {
+          const nextIdx = autoQueueIndexRef.current + 1;
+          if (nextIdx < autoQueueItemsRef.current.length) {
+            autoQueueIndexRef.current = nextIdx;
+            const nextItem = autoQueueItemsRef.current[nextIdx];
+            const total = autoQueueItemsRef.current.length;
+            setPortalAutoFillBatchPos({ current: nextIdx + 1, total });
+            setScreenAutopilotGoal('OPEN_ADD_LISTING');
+            setScreenAutopilotStepText(`Auto-Queue: Advancing to Listing ${nextIdx + 1} of ${total} (${nextItem.sku})...`);
+            window.setTimeout(async () => {
+              if (!screenAutopilotActiveRef.current || screenAutopilotPausedRef.current) return;
+              const imgs = await renderFourAnglesForPortal(nextItem);
+              const nextPayload = buildPortalAutoFillPayload(nextItem, imgs, {
+                bulkMode: 'auto_queue',
+                batchIndex: nextIdx + 1,
+                batchTotal: total,
+              });
+              const injected = await injectScriptIntoOpenNativeWebView({
+                payload: nextPayload,
+                navigateUrl: 'https://seller.flipkart.com/index.html#dashboard/listings-management',
+                stepBanner: `Auto-Queue ${nextIdx + 1}/${total}: ${nextItem.sku}`,
+              });
+              if (!injected) {
+                await launchLiveWebViewAutoInjector(nextItem, imgs, nextIdx + 1, total, nextPayload);
+              }
+            }, 2200);
+          } else {
+            setScreenAutopilotActive(false);
+            screenAutopilotActiveRef.current = false;
+            setScreenAutopilotStepText(`✅ All ${autoQueueItemsRef.current.length} Listings Completed in Auto-Queue!`);
+            showToast(`🎉 Auto-Queue Complete: All ${autoQueueItemsRef.current.length} listings processed!`, 'success');
+          }
+        } else if (screenAutopilotActiveRef.current) {
+          setScreenAutopilotActive(false);
+          screenAutopilotActiveRef.current = false;
+        }
       },
     });
     return () => {
@@ -4672,7 +4841,90 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         window.clearTimeout(autoReturnTimerRef.current);
       }
     };
-  }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount]);
+  }, [portalSessionStore, sellerAccountName, portalSessionEmail, sellerLoginId, portalCsrfToken, portalCookieCount, bulkListingMode]);
+
+  // Continuous 1.8s Read -> Decide -> Act -> Verify Gemini AI Screen-Reader Autopilot Loop
+  useEffect(() => {
+    if (!screenAutopilotActive) return;
+    let cancelled = false;
+    let busy = false;
+
+    const tick = async () => {
+      if (cancelled || busy || screenAutopilotPausedRef.current || !screenAutopilotActiveRef.current) return;
+      busy = true;
+      try {
+        const snapshot = await captureNativeScreenNodes();
+        if (snapshot.source === 'none' || !snapshot.nodesJson || snapshot.nodesJson === '[]') {
+          busy = false;
+          return;
+        }
+        let nodes: ScreenNodeSnapshot[] = [];
+        try {
+          nodes = JSON.parse(snapshot.nodesJson);
+        } catch {
+          nodes = [];
+        }
+        if (nodes.length === 0) {
+          busy = false;
+          return;
+        }
+
+        const activeQueue = autoQueueItemsRef.current;
+        const idx = Math.min(autoQueueIndexRef.current, Math.max(0, activeQueue.length - 1));
+        const activeItem = activeQueue[idx] || generatedList[0];
+        const cleanBrand = brandName.trim() || 'Generic';
+        const verticalQuery = (activeItem?.categoryName && !/^general/i.test(activeItem.categoryName))
+          ? activeItem.categoryName
+          : (productName || 'Massage Oils');
+
+        const decision = await decideNextAutopilotAction(
+          nodes,
+          {
+            goal: autopilotGoalRef.current,
+            mode: bulkListingMode,
+            brand: cleanBrand,
+            verticalQuery,
+            sku: activeItem?.sku || 'SKU-001',
+            title: activeItem?.title || productName || 'Product',
+            mrp: activeItem?.mrp || mrpPrice || '499',
+            sellingPrice: activeItem?.price || sellingPrice || '299',
+            stock: activeItem?.stockQty || stockQty || '50',
+            autoSendToQc,
+            currentUrl: snapshot.currentUrl,
+            batchIndex: idx + 1,
+            batchTotal: Math.max(1, activeQueue.length),
+          },
+          parseKeys(geminiKeys)
+        );
+
+        if (decision.action !== 'WAIT' && decision.action !== 'DONE') {
+          const badge = decision.source === 'gemini-vision' ? 'Gemini AI Vision' : '0ms Rule';
+          setScreenAutopilotStepText(`[${badge}] ${decision.reason}`);
+          if (decision.nextGoal) {
+            setScreenAutopilotGoal(decision.nextGoal);
+          }
+          await dispatchNativeAutopilotAction({
+            action: decision.action,
+            targetText: decision.targetText,
+            inputValue: decision.inputValue,
+            cx: decision.boundsCenter?.[0] ?? 0,
+            cy: decision.boundsCenter?.[1] ?? 0,
+            pressEnter: Boolean(decision.pressEnter),
+          });
+        }
+      } catch {
+        // Keep loop resilient across transitions
+      } finally {
+        busy = false;
+      }
+    };
+
+    const intervalId = window.setInterval(tick, 1800);
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+    };
+  }, [screenAutopilotActive, bulkListingMode, brandName, productName, mrpPrice, sellingPrice, stockQty, autoSendToQc, geminiKeys, generatedList]);
 
   useEffect(() => {
     const unsubBack = subscribeAndroidHardwareBackButton(() => {
@@ -4819,10 +5071,11 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     showToast(`Logged out of ${platform} Seller Hub session. Tap Login anytime to switch account.`, 'info');
   };
 
-  // Build full 4-Image (1200x1200) + Brand-Scrubbed 5-Tab Catalog Payload for Direct Portal Upload & Auto-Injector
+  // Build full 4-Image (1200x1200) + Brand-Scrubbed 5-Tab / 3-Bulk-Mode Catalog Payload
   const buildPortalAutoFillPayload = (
     item: GeneratedListing,
-    images: string[]
+    images: string[],
+    extras?: Partial<PortalAutoFillPayload>
   ): PortalAutoFillPayload => {
     const cleanBrand = brandName.trim() || 'Generic';
     const rawDims = item.packageDimensions || packageDimensions;
@@ -4852,7 +5105,66 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
       keywords: scrubBrandAndMarketplaceText(item.keywords, cleanBrand, 'keywords'),
       images: images.slice(0, 4),
       autoSendToQc,
+      bulkMode: bulkListingMode,
+      batchIndex: 1,
+      batchTotal: Math.max(1, generatedList.length),
+      ...extras,
     };
+  };
+
+  // Convert generated listings into Flipkart Bulk Workbook rows for Mode A (.xlsx)
+  const buildBulkWorkbookRows = (items: GeneratedListing[]): FlipkartBulkRowInput[] => {
+    const cleanBrand = brandName.trim() || 'Generic';
+    return items.map((item) => ({
+      sku: item.sku,
+      brand: cleanBrand,
+      category: item.categoryName || autoFillInfo?.category || 'General',
+      title: item.title,
+      variationLabel: item.variationLabel || 'Single Pack',
+      packInfo: item.packInfo || getComboSummary(item.packCount),
+      mrp: item.mrp,
+      sellingPrice: item.price,
+      stock: item.stockQty || stockQty || '50',
+      procurementSla: '2',
+      hsn: hsnCode || '33049990',
+      gst: gstPercent || '18',
+      origin: item.countryOfOrigin || countryOfOrigin || 'India',
+      shelfLife: item.shelfLife || shelfLife || '24 Months',
+      weight: item.packageWeight || packageWeight || '250 gm',
+      dimensions: item.packageDimensions || packageDimensions || '12 x 8 x 6 cm',
+      bulletPoints: item.bulletPoints || [],
+      description: item.description,
+      keywords: item.keywords,
+      qcScore: item.qcScore ?? 98,
+      titleOverlapPct: item.titleOverlapPct ?? 0,
+    }));
+  };
+
+  // 1-Tap Download Flipkart-Compliant Multi-Row Bulk Catalog Workbook (.xlsx)
+  const handleDownloadBulkWorkbookXlsx = async () => {
+    if (generatedList.length === 0) {
+      showToast('Generate listings first to export the Flipkart Bulk Workbook (.xlsx).', 'warning');
+      return;
+    }
+    setBulkWorkbookExporting(true);
+    try {
+      const ordered = [...generatedList].reverse();
+      const rows = buildBulkWorkbookRows(ordered);
+      const res = await downloadFlipkartBulkXlsx(rows);
+      const ts = new Date().toLocaleTimeString();
+      setBulkSheetGeneratedAt(ts);
+      setBulkSheetCount(res.rowCount);
+      localStorage.setItem('al_bulk_sheet_at', ts);
+      localStorage.setItem('al_bulk_sheet_count', String(res.rowCount));
+      showToast(
+        `✅ Exported ${res.fileName} (${res.rowCount} unique variations · 4× 1200px refs · Flipkart Bulk Ready!)`,
+        'success'
+      );
+    } catch {
+      showToast('Could not generate Bulk Workbook (.xlsx). Please retry.', 'warning');
+    } finally {
+      setBulkWorkbookExporting(false);
+    }
   };
 
   // Build 1-Tap Live Portal Auto-Fill & 4-Image DataTransfer JS Payload
@@ -4897,22 +5209,35 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     return guarded.images;
   };
 
-  // Smart Live WebView Auto-Injector Fallback (Desktop Flipkart 5-Tab Form Engine + Sequential 1200x1200 Upload)
+  // Smart Live WebView Auto-Injector Fallback (Desktop Flipkart 5-Tab / Bulk / Variant Engine + Screen-Reader Autopilot)
   const launchLiveWebViewAutoInjector = async (
     item: GeneratedListing,
     rendered4: string[],
     listingIndex = 1,
-    totalListings = 1
+    totalListings = 1,
+    payloadOverride?: PortalAutoFillPayload
   ) => {
     const addListingUrl =
       SELLER_ADD_LISTING_URLS[item.platform] ||
       'https://seller.flipkart.com/index.html#dashboard/listings-management';
-    const payload = buildPortalAutoFillPayload(item, rendered4);
+    const payload = payloadOverride || buildPortalAutoFillPayload(item, rendered4, {
+      batchIndex: listingIndex,
+      batchTotal: totalListings,
+    });
 
     setPortalAutoFillBatchPos({ current: listingIndex, total: totalListings });
-    setPortalAutoFillProgressText(
-      `5-Tab Engine (${autoSendToQc ? 'Auto-Send QC' : 'Safe Draft'}): Listing ${listingIndex}/${totalListings}...`
-    );
+    const modeLabel =
+      payload.bulkMode === 'bulk_sheet'
+        ? `Mode A Bulk (${totalListings}-Row .xlsx)`
+        : payload.bulkMode === 'variant_matrix'
+        ? `Mode B Variant Matrix (${payload.variants?.length || totalListings} Variants)`
+        : `Mode C Auto-Queue (${listingIndex}/${totalListings})`;
+    const statusMsg = `${modeLabel} · ${autoSendToQc ? 'Auto-Send QC' : 'Safe Draft'}...`;
+    setPortalAutoFillProgressText(statusMsg);
+    setScreenAutopilotStepText(statusMsg);
+    setScreenAutopilotGoal('OPEN_ADD_LISTING');
+    setScreenAutopilotPaused(false);
+    setScreenAutopilotActive(true);
 
     if (isNativeAndroidCapacitor()) {
       const opened = await openNativeEmbeddedPortalWebView({
@@ -4931,7 +5256,7 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
     // Web preview embedded fallback: open full-screen embedded WebView modal in Auto-Fill mode with visible floating pill
     setPortalWebViewUrl(addListingUrl);
     setPortalWebViewMode('autofill');
-    setPortalWebViewStatus(`Auto-Filling Listing ${listingIndex} of ${totalListings}...`);
+    setPortalWebViewStatus(statusMsg);
     setPortalAutoFillListing(item);
     setPortalAutoFillImages(rendered4);
     setPortalLoginModalOpen(true);
@@ -5124,16 +5449,79 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
 
       setGeneratedList([newItem]);
       setCompletedCount(1);
+      autoQueueItemsRef.current = [newItem];
+      autoQueueIndexRef.current = 0;
       await handlePublishSingleToPortal(newItem, 1, 1);
       scheduleQcCheck(newItem.sku, 1);
       setLiveBanner(`✅ Published ${sku} (4 Angles: Front, Back, Side, Lifestyle) directly to ${portalSessionStore} (${platform} QC)!`);
       return;
     }
 
-    const pendingIdx = generatedList.findIndex((l) => l.portalStatus !== 'submitted_qc');
-    const target = pendingIdx >= 0 ? generatedList[pendingIdx] : generatedList[0];
-    await handlePublishSingleToPortal(target, pendingIdx >= 0 ? pendingIdx + 1 : 1, generatedList.length);
-    setLiveBanner(`✅ Published ${target.sku} (${Math.max(4, target.photosCount)} Angles) directly to ${portalSessionStore} (${platform} QC)!`);
+    // TRUE 5-IN-1 SMART BULK LISTING ENGINE (All N Listings in One Run: Mode A Bulk Sheet | Mode B Variant Matrix | Mode C Auto-Queue)
+    const orderedBatch = [...generatedList].reverse();
+    autoQueueItemsRef.current = orderedBatch;
+    autoQueueIndexRef.current = 0;
+
+    if (orderedBatch.length >= 2 && bulkListingMode === 'bulk_sheet') {
+      setLiveBanner(`📊 Mode A (Bulk Upload): Building ${orderedBatch.length}-row Flipkart .xlsx Workbook & Launching Autopilot...`);
+      const workbook = await generateFlipkartBulkXlsxBlob(buildBulkWorkbookRows(orderedBatch));
+      const first = orderedBatch[0];
+      const rendered4 = await renderFourAnglesForPortal(first);
+      const bulkPayload = buildPortalAutoFillPayload(first, rendered4, {
+        bulkMode: 'bulk_sheet',
+        bulkFileBase64: workbook.base64,
+        bulkFileName: workbook.fileName,
+        bulkFileMime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        batchIndex: 1,
+        batchTotal: orderedBatch.length,
+      });
+      await launchLiveWebViewAutoInjector(first, rendered4, 1, orderedBatch.length, bulkPayload);
+      showToast(
+        `🚀 Mode A Autopilot started: Uploading all ${orderedBatch.length} listings via "${workbook.fileName}" in 1 shot!`,
+        'success'
+      );
+      return;
+    }
+
+    if (orderedBatch.length >= 2 && bulkListingMode === 'variant_matrix') {
+      setLiveBanner(`🧩 Mode B (Variant Matrix): Preparing all ${orderedBatch.length} variants inside 1 Parent Listing...`);
+      const first = orderedBatch[0];
+      const rendered4 = await renderFourAnglesForPortal(first);
+      const variantSpecs: VariantRowSpec[] = orderedBatch.map((l) => ({
+        sku: l.sku,
+        variationLabel: l.variationLabel || 'Single Pack',
+        packInfo: l.packInfo || getComboSummary(l.packCount),
+        mrp: l.mrp,
+        sellingPrice: l.price,
+        stock: l.stockQty || stockQty || '50',
+        procurementSla: '2',
+      }));
+      const matrixPayload = buildPortalAutoFillPayload(first, rendered4, {
+        bulkMode: 'variant_matrix',
+        variants: variantSpecs,
+        batchIndex: 1,
+        batchTotal: orderedBatch.length,
+      });
+      await launchLiveWebViewAutoInjector(first, rendered4, 1, orderedBatch.length, matrixPayload);
+      showToast(
+        `🧩 Mode B Variant Matrix Autopilot started: Adding ${orderedBatch.length} variant rows in 1 parent listing!`,
+        'success'
+      );
+      return;
+    }
+
+    // Mode C: Continuous Auto-Queue Loop (1/N -> 2/N -> ... -> N/N) or Single Item
+    const first = orderedBatch[0];
+    const rendered4 = await renderFourAnglesForPortal(first);
+    const queuePayload = buildPortalAutoFillPayload(first, rendered4, {
+      bulkMode: 'auto_queue',
+      batchIndex: 1,
+      batchTotal: orderedBatch.length,
+    });
+    setLiveBanner(
+      `🤖 Mode C Auto-Queue Autopilot: Starting 1 of ${orderedBatch.length} (${first.sku}) → loops automatically through all ${orderedBatch.length}!`
+    );
+    await launchLiveWebViewAutoInjector(first, rendered4, 1, orderedBatch.length, queuePayload);
   };
 
   // Mode B: Launch Railway Cloud Login & Sync Session
@@ -5522,9 +5910,107 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
         </div>
       )}
 
+      {/* ==================== FLOATING EMERGENCY STOP / PAUSE AUTOPILOT PILL ==================== */}
+      {screenAutopilotActive && (
+        <div className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] max-w-[94vw] flex items-center gap-2 rounded-full bg-slate-950/95 border border-indigo-400/50 px-3 py-1.5 shadow-[0_8px_30px_rgba(79,70,229,0.45)] backdrop-blur-xl">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-indigo-100 truncate max-w-[200px] sm:max-w-[320px]">
+            <span className={`w-2 h-2 rounded-full shrink-0 ${screenAutopilotPaused ? 'bg-amber-400' : 'bg-emerald-400 animate-pulse'}`} />
+            <span className="truncate">
+              {screenAutopilotStepText || `Autopilot ${portalAutoFillBatchPos.current}/${portalAutoFillBatchPos.total}`}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={handleToggleScreenAutopilotPause}
+            className={`px-3 py-1 rounded-full text-[11px] font-extrabold text-white transition-colors whitespace-nowrap cursor-pointer ${
+              screenAutopilotPaused
+                ? 'bg-emerald-600 hover:bg-emerald-500'
+                : 'bg-amber-600 hover:bg-amber-500'
+            }`}
+          >
+            {screenAutopilotPaused ? '▶ Resume Autopilot' : '⏸ Pause Autopilot'}
+          </button>
+          <button
+            type="button"
+            onClick={handleStopScreenAutopilot}
+            className="px-2.5 py-1 rounded-full bg-rose-600/90 hover:bg-rose-500 text-[11px] font-extrabold text-white whitespace-nowrap cursor-pointer"
+            title="Emergency Stop Autopilot"
+          >
+            ⏹ Stop
+          </button>
+        </div>
+      )}
+
       {/* ==================== TAB 1: LISTING STUDIO ==================== */}
       {activeTab === 'studio' && (
         <main className="max-w-6xl mx-auto px-4 pt-4 pb-6 space-y-4">
+          {/* 1-TAP ANDROID ACCESSIBILITY AI SCREEN-READER AUTOPILOT PERMISSION BANNER */}
+          <section
+            className={`rounded-2xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 backdrop-blur-xl transition-colors ${
+              accessibilityEnabled
+                ? 'bg-emerald-950/40 border-emerald-400/45'
+                : 'bg-amber-950/35 border-amber-400/45'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                  accessibilityEnabled
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/40'
+                    : 'bg-amber-500/20 text-amber-300 border border-amber-400/40'
+                }`}
+              >
+                <Cpu className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-extrabold text-white">
+                    AI Screen-Reader Autopilot:
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-extrabold ${
+                      accessibilityEnabled
+                        ? 'bg-emerald-500/25 text-emerald-200 border border-emerald-400/50'
+                        : 'bg-amber-500/25 text-amber-200 border border-amber-400/50'
+                    }`}
+                  >
+                    <span className={`w-1.5 h-1.5 rounded-full ${accessibilityEnabled ? 'bg-emerald-400' : 'bg-amber-400'}`} />
+                    {accessibilityEnabled ? 'ON (Real Touch Ready)' : 'OFF'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 leading-snug mt-0.5">
+                  {accessibilityEnabled
+                    ? 'Live screen tree reader + Gemini 2.5 Flash vision brain + genuine finger tap gestures active for Flipkart Seller Hub.'
+                    : 'Turn ON once in Android Accessibility Settings to unlock real human-finger tap gestures & cross-frame screen reading.'}
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => refreshAccessibilityStatus(false)}
+                disabled={checkingAccessibility}
+                className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-[11px] font-semibold cursor-pointer"
+                title="Re-check Android Accessibility Service status"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${checkingAccessibility ? 'animate-spin' : ''}`} />
+                <span>Check</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleEnableAccessibilityAutopilot}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold transition-colors whitespace-nowrap cursor-pointer ${
+                  accessibilityEnabled
+                    ? 'bg-emerald-600/80 hover:bg-emerald-500 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-[0_0_16px_rgba(245,158,11,0.35)]'
+                }`}
+              >
+                <ShieldCheck className="w-3.5 h-3.5" />
+                <span>{accessibilityEnabled ? 'Accessibility Settings' : 'Enable Screen-Reader Autopilot'}</span>
+              </button>
+            </div>
+          </section>
+
           {/* Marketplace + Connected Account + Quick Portal / CSV Bar (with subtle brand splash watermark) */}
           <section className="relative overflow-hidden bg-slate-900/75 backdrop-blur-xl p-3.5 rounded-2xl border border-indigo-500/20 shadow-[0_0_24px_rgba(79,70,229,0.08)] flex flex-wrap items-center justify-between gap-3">
             <div className="pointer-events-none select-none absolute -right-4 -bottom-4 opacity-[0.07]">
@@ -5618,7 +6104,11 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white px-3.5 py-2 rounded-xl text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
                   >
                     <Rocket className="w-3.5 h-3.5 text-amber-300" />
-                    <span>Publish Directly to {platform} Portal</span>
+                    <span>
+                      {generatedList.length >= 2
+                        ? `Publish All ${generatedList.length} Listings to ${platform}`
+                        : `Publish Directly to ${platform} Portal`}
+                    </span>
                   </button>
                 </>
               ) : (
@@ -5633,11 +6123,17 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
               )}
               <button
                 type="button"
-                onClick={() => exportCsv(false)}
-                disabled={generatedList.length === 0}
+                onClick={handleDownloadBulkWorkbookXlsx}
+                disabled={generatedList.length === 0 || bulkWorkbookExporting}
                 className="inline-flex items-center gap-1.5 bg-emerald-600/90 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap tabular-nums cursor-pointer"
+                title="Download Flipkart-compliant Multi-Row Bulk Catalog Workbook (.xlsx)"
               >
-                <Download className="w-3.5 h-3.5" /> CSV ({generatedList.length})
+                {bulkWorkbookExporting ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                )}
+                Bulk .xlsx ({generatedList.length})
               </button>
             </div>
           </section>
@@ -6633,6 +7129,75 @@ Return ONLY valid JSON: {"title": "...", "bullets": ["...", "...", "...", "...",
                     className="w-5 h-5 accent-indigo-500 shrink-0"
                   />
                 </label>
+
+                {/* TRUE 5-IN-1 SMART BULK LISTING MODE ENGINE (Mode A: 1-File Bulk .xlsx | Mode B: 5-in-1 Variant Matrix | Mode C: Auto-Queue) */}
+                <div className="rounded-xl bg-slate-950/90 border border-indigo-400/35 p-3 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-extrabold text-indigo-100 flex items-center gap-1.5">
+                      <Layers className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                      <span>5-in-1 Smart Bulk Publish Mode ({totalCount} Listings)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleDownloadBulkWorkbookXlsx}
+                      disabled={generatedList.length === 0 || bulkWorkbookExporting}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300 hover:text-emerald-200 disabled:opacity-45 cursor-pointer"
+                    >
+                      <FileSpreadsheet className="w-3.5 h-3.5" />
+                      <span>Download Bulk .xlsx</span>
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          id: 'bulk_sheet' as BulkListingMode,
+                          title: 'Mode A: Bulk Upload',
+                          sub: '1-File .xlsx (All N in 1 shot)',
+                        },
+                        {
+                          id: 'variant_matrix' as BulkListingMode,
+                          title: 'Mode B: Variant Matrix',
+                          sub: `List as ${totalCount} Variants in 1 Parent`,
+                        },
+                        {
+                          id: 'auto_queue' as BulkListingMode,
+                          title: 'Mode C: Auto-Queue',
+                          sub: `Loop 1/${totalCount} → ${totalCount}/${totalCount} auto`,
+                        },
+                      ]
+                    ).map((m) => (
+                      <button
+                        type="button"
+                        key={m.id}
+                        onClick={() => setBulkListingMode(m.id)}
+                        className={`p-2.5 rounded-xl text-left border transition-colors cursor-pointer ${
+                          bulkListingMode === m.id
+                            ? 'bg-indigo-600/90 text-white border-indigo-300 shadow-[0_0_12px_rgba(99,102,241,0.35)]'
+                            : 'bg-slate-900/90 text-slate-300 border-slate-700/80 hover:border-indigo-400/50'
+                        }`}
+                      >
+                        <div className="text-[11px] font-extrabold">{m.title}</div>
+                        <div className="text-[10px] opacity-85 mt-0.5 leading-snug">{m.sub}</div>
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Quick Toggle: List as N Variants in 1 Parent Listing (Mode B) */}
+                  <label className="flex items-center justify-between gap-3 pt-1 border-t border-slate-800/80 cursor-pointer">
+                    <div className="text-[11px] text-slate-300 leading-snug">
+                      <span className="font-bold text-white">List as {totalCount} Variants in 1 Parent Listing:</span>{' '}
+                      Autopilot taps <span className="text-indigo-300 font-semibold">“Add Variant”</span> {Math.max(1, totalCount - 1)}× &amp; fills every row&apos;s SKU/Pack/MRP/Selling Price.
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={bulkListingMode === 'variant_matrix'}
+                      onChange={(e) => setBulkListingMode(e.target.checked ? 'variant_matrix' : 'bulk_sheet')}
+                      className="w-4 h-4 accent-indigo-500 shrink-0"
+                    />
+                  </label>
+                </div>
 
                 {/* Safe Draft vs. Auto-Send to QC Switch (Real Flipkart 5-Tab Form Engine) */}
                 <label className="flex items-center justify-between gap-3 rounded-xl bg-emerald-500/10 border border-emerald-400/35 p-3 cursor-pointer">
